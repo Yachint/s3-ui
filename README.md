@@ -23,7 +23,7 @@ STATIC_DIR=web/dist PORT=8080 node --env-file=.env server/dist/server.js
 
 ## Production deploy (VPS + traefik)
 
-Prerequisites: Docker with an external `traefik` network and a traefik instance doing TLS.
+Prerequisites: Docker and a traefik instance doing TLS with its docker provider enabled. Routing is label-based; a host-network traefik reaches the container on the compose project's default bridge network, so no shared docker network is needed.
 
 1. Clone the repo on the VPS and create `.env` (see table below). **Never commit `.env`.**
 2. Edit `docker-compose.yml`: set your domain in the ``Host(`files.example.com`)`` rule and make the `entrypoints` / `certresolver` names match your traefik config.
@@ -31,7 +31,7 @@ Prerequisites: Docker with an external `traefik` network and a traefik instance 
    docker compose up -d --build
    ```
 
-The container serves the SPA and API on port 8080 (traefik network only, no published ports) and has a `/healthz` healthcheck baked in.
+The container serves the SPA and API on port 8080 (no published ports — traefik proxies to it directly) and has a `/healthz` healthcheck baked in.
 
 ### Environment variables (`.env`)
 
@@ -105,7 +105,7 @@ A preferred agent prompt is:
 - **PIN lockout:** login uses constant-time comparison, a fixed ~250 ms delay per attempt, and a global exponential lockout after 5 failures (429 + `retryAfterSeconds`).
 - **Sessions:** stateless HMAC-signed cookie (`HttpOnly; Secure; SameSite=Strict`), 30-day expiry — no session store.
 - **Upload API:** `Authorization: Bearer $API_KEY` on `/api/objects/*` only; the browser session cannot upload, the API key cannot browse.
-- **TLS:** terminated by traefik; the container is reachable only over the internal traefik network.
+- **TLS:** terminated by traefik; the container publishes no host ports and is reached only by traefik over its docker bridge network.
 
 ## Final step: make the bucket private
 
