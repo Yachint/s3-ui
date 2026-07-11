@@ -4,6 +4,8 @@ import { setNavigateImpl } from "./nav";
 import { Login } from "./views/Login";
 import { Browse } from "./views/Browse";
 import { Viewer } from "./views/Viewer";
+import { Upload } from "./views/Upload";
+import { routeKind } from "./routes";
 
 /** Decode a `/prefix/of/segments` style path tail into a decoded string, joined by "/". */
 function decodeTail(tail: string): string {
@@ -33,17 +35,22 @@ export default function App() {
   }, []);
 
   const pathname = path.split("?")[0];
-  const isBrowseRoute = pathname === "/b" || pathname === "/b/" || pathname.startsWith("/b/");
-  const isViewRoute = pathname.startsWith("/view/") && pathname.length > "/view/".length;
-  const isKnownRoute = pathname === "/login" || isBrowseRoute || isViewRoute;
+  const route = routeKind(pathname);
+  const isBrowseRoute = route === "browse";
+  const isViewRoute = route === "view";
+  const isKnownRoute = route !== "unknown";
 
   useEffect(() => {
     if (!isKnownRoute) navigate("/b/");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isKnownRoute, pathname]);
 
-  if (pathname === "/login") {
+  if (route === "login") {
     return <Login />;
+  }
+
+  if (route === "upload") {
+    return <Upload />;
   }
 
   if (isBrowseRoute) {

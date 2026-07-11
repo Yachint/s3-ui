@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { login } from "../api";
 import { navigate } from "../nav";
+import { UPLOAD_LINK_LABEL, UPLOAD_PATH } from "../uploadContract";
 
 const PIN_LENGTH = 4;
 
@@ -166,6 +167,7 @@ export function Login() {
             Log in
           </button>
         </form>
+        <a className="login-upload-link" href={UPLOAD_PATH}>{UPLOAD_LINK_LABEL}</a>
       </div>
     </div>
   );

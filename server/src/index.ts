@@ -9,6 +9,7 @@ import { buildAuthRoutes } from "./auth.js";
 import { buildApiRoutes } from "./api.js";
 import { buildUploadRoutes } from "./upload.js";
 import { SearchIndex } from "./searchIndex.js";
+import { buildDiscoveryRoutes } from "./discovery.js";
 
 let config;
 try {
@@ -32,6 +33,7 @@ app.use("*", async (c, next) => {
 });
 
 app.get("/healthz", (c) => c.text("ok"));
+app.route("/", buildDiscoveryRoutes(config));
 
 // Order matters: Hono's router matches mounted sub-app prefixes in
 // registration order, and a broader prefix registered first will swallow

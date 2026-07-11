@@ -42,6 +42,7 @@ export interface HeadResult {
   exists: boolean;
   size: number | null;
   contentType: string | null;
+  etag: string | null;
 }
 
 const xmlParser = new XMLParser({ ignoreAttributes: true });
@@ -81,6 +82,7 @@ const EXTENSION_MIME: Record<string, string> = {
   svg: "image/svg+xml",
   avif: "image/avif",
   txt: "text/plain",
+  xml: "application/xml",
   json: "application/json",
   csv: "text/csv",
   html: "text/html",
@@ -283,7 +285,7 @@ export class R2Client {
   async head(key: string): Promise<HeadResult> {
     const res = await this.client.fetch(this.objectUrl(key), { method: "HEAD" });
     if (res.status === 404) {
-      return { exists: false, size: null, contentType: null };
+      return { exists: false, size: null, contentType: null, etag: null };
     }
     if (!res.ok) {
       throw new R2Error(res.status, await this.readErrorBody(res));
@@ -294,6 +296,7 @@ export class R2Client {
       exists: true,
       size: size !== null ? Number(size) : null,
       contentType,
+      etag: res.headers.get("etag"),
     };
   }
 
@@ -305,15 +308,19 @@ export class R2Client {
     key: string,
     body: ReadableStream | ArrayBuffer | Uint8Array | null,
     contentType: string,
-    contentLength: number
+    contentLength: number,
+    options: { ifNoneMatch?: boolean; ifMatch?: string } = {}
   ): Promise<void> {
     const url = this.objectUrl(key);
+    const headers: Record<string, string> = {
+      "content-type": contentType,
+      "content-length": String(contentLength),
+    };
+    if (options.ifNoneMatch) headers["if-none-match"] = "*";
+    if (options.ifMatch) headers["if-match"] = options.ifMatch;
     const signed = await this.client.sign(url, {
       method: "PUT",
-      headers: {
-        "content-type": contentType,
-        "content-length": String(contentLength),
-      },
+      headers,
       body: body as BodyInit | null,
     });
     const res = await fetch(signed);

@@ -1,12 +1,38 @@
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Config } from "./config.js";
 import { R2Client, R2Error, guessContentType } from "./r2.js";
 import type { SearchIndex } from "./searchIndex.js";
 
 const MAX_KEY_LENGTH = 1024;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100MB
+const CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const AGENT_FILENAME_RE = /^(A-[0-9A-HJKMNP-TV-Z]{8})_(.+)$/;
+
+export function generateAgentUploadId(bytes: Uint8Array = randomBytes(5)): string {
+  if (bytes.length !== 5) throw new Error("agent upload IDs require exactly 5 random bytes");
+  let value = 0n;
+  for (const byte of bytes) value = (value << 8n) | BigInt(byte);
+  let encoded = "";
+  for (let i = 0; i < 8; i++) {
+    encoded = CROCKFORD_BASE32[Number(value & 31n)] + encoded;
+    value >>= 5n;
+  }
+  return `A-${encoded}`;
+}
+
+export function prefixAgentKey(requestedKey: string, agentUploadId: string): string {
+  const slash = requestedKey.lastIndexOf("/");
+  const directory = slash >= 0 ? requestedKey.slice(0, slash + 1) : "";
+  const filename = requestedKey.slice(slash + 1);
+  return `${directory}${agentUploadId}_${filename}`;
+}
+
+function agentIdentityFromKey(key: string): string | null {
+  const filename = key.slice(key.lastIndexOf("/") + 1);
+  return AGENT_FILENAME_RE.exec(filename)?.[1] ?? null;
+}
 
 function sha256(input: string): Buffer {
   return createHash("sha256").update(input, "utf8").digest();
@@ -43,7 +69,8 @@ function decodeKeyFromWildcard(wildcard: string): string {
 function isValidObjectKey(key: string): boolean {
   if (!key) return false;
   if (key.startsWith("/")) return false;
-  if (key.length > MAX_KEY_LENGTH) return false;
+  // S3/R2's key limit is measured in UTF-8 bytes, not JavaScript code units.
+  if (Buffer.byteLength(key, "utf8") > MAX_KEY_LENGTH) return false;
   // NOTE: for path-derived keys this ".." check is effectively dead code —
   // WHATWG URL normalization (Node/undici, and curl client-side too)
   // collapses ".." segments, including %2e%2e, BEFORE routing, so a PUT to
@@ -67,8 +94,22 @@ function encodeKeyPath(key: string): string {
     .join("/");
 }
 
-function handleR2Error(c: Context, err: unknown) {
+function handleR2Error(
+  c: Context,
+  err: unknown,
+  conditionalMode: "create" | "overwrite" | null = null,
+  key?: string
+) {
   if (err instanceof R2Error) {
+    if (conditionalMode && (err.status === 409 || err.status === 412)) {
+      return c.json({
+        error: conditionalMode === "create"
+          ? "object already exists"
+          : "object changed during overwrite",
+        key,
+        retryable: true,
+      }, 409);
+    }
     console.error(`[upload] r2 upstream error status=${err.status} body=${err.message}`);
     return c.json({ error: "r2 request failed", status: err.status }, 502);
   }
@@ -91,7 +132,27 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
 
   app.put("/:path{.+}", async (c) => {
     const wildcard = c.req.param("path") ?? "";
-    const key = decodeKeyFromWildcard(wildcard);
+    const requestedKey = decodeKeyFromWildcard(wildcard);
+    if (!isValidObjectKey(requestedKey) || requestedKey.endsWith("/")) {
+      return c.json({ error: "invalid key" }, 400);
+    }
+
+    const overwriteHeader = c.req.header("x-allow-overwrite");
+    if (overwriteHeader !== undefined && overwriteHeader !== "true") {
+      return c.json({ error: "x-allow-overwrite must be true when provided" }, 400);
+    }
+    const overwrite = overwriteHeader === "true";
+    const existingAgentId = agentIdentityFromKey(requestedKey);
+    if (overwrite && !existingAgentId) {
+      return c.json({ error: "overwrite requires an exact agent-prefixed key" }, 400);
+    }
+    // A create always gets fresh server-controlled identity, even if the
+    // caller's requested filename happens to resemble an agent-prefixed key.
+    const agentUploadId = overwrite ? existingAgentId! : generateAgentUploadId();
+    const key = overwrite ? requestedKey : prefixAgentKey(requestedKey, agentUploadId);
+    // Validate the effective stored key after adding the eleven-byte agent
+    // prefix. A requested key can fit by itself yet exceed R2's 1024-byte
+    // limit after transformation.
     if (!isValidObjectKey(key)) {
       return c.json({ error: "invalid key" }, 400);
     }
@@ -101,7 +162,7 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
       return c.json({ error: "content-length header is required" }, 411);
     }
     const contentLength = Number(contentLengthHeader);
-    if (!Number.isFinite(contentLength) || contentLength < 0) {
+    if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
       return c.json({ error: "invalid content-length" }, 400);
     }
     if (contentLength > MAX_UPLOAD_BYTES) {
@@ -114,10 +175,32 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
         ? contentTypeHeader
         : guessContentType(key);
 
+    let overwriteEtag: string | undefined;
+    if (overwrite) {
+      try {
+        const current = await r2.head(key);
+        if (!current.exists) {
+          return c.json({ error: "object not found", key }, 404);
+        }
+        if (!current.etag) {
+          return c.json({ error: "object cannot be safely overwritten", key }, 409);
+        }
+        overwriteEtag = current.etag;
+      } catch (err) {
+        return handleR2Error(c, err);
+      }
+    }
+
     try {
-      await r2.put(key, c.req.raw.body, contentType, contentLength);
+      await r2.put(
+        key,
+        c.req.raw.body,
+        contentType,
+        contentLength,
+        overwrite ? { ifMatch: overwriteEtag } : { ifNoneMatch: true }
+      );
     } catch (err) {
-      return handleR2Error(c, err);
+      return handleR2Error(c, err, overwrite ? "overwrite" : "create", key);
     }
 
     searchIndex.upsert({
@@ -127,7 +210,14 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
     });
 
     const viewUrl = `${config.publicBaseUrl}/view/${encodeKeyPath(key)}`;
-    return c.json({ key, size: contentLength, contentType, viewUrl }, 201);
+    return c.json({
+      agentUploadId,
+      requestedKey,
+      key,
+      size: contentLength,
+      contentType,
+      viewUrl,
+    }, 201);
   });
 
   app.get("/:path{.+}", async (c) => {

@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { Config } from "../src/config.js";
+import { buildDiscoveryRoutes, openApiDocument } from "../src/discovery.js";
+import { R2Error, guessContentType } from "../src/r2.js";
+import type { R2Client, R2ObjectPage } from "../src/r2.js";
+import { SearchIndex } from "../src/searchIndex.js";
+import { buildUploadRoutes, generateAgentUploadId, prefixAgentKey } from "../src/upload.js";
+
+const config: Config = {
+  r2AccountId: "account", r2AccessKeyId: "access", r2SecretAccessKey: "secret", r2Bucket: "bucket",
+  authUsername: "user", authPin: "1234", sessionSecret: "a-session-secret-that-is-at-least-32-characters",
+  apiKey: "agent-secret", publicBaseUrl: "https://files.example.test", port: 8787, nodeEnv: "test",
+};
+const auth = { authorization: `Bearer ${config.apiKey}` };
+const inertTimers = { setTimer: () => ({}), clearTimer: () => {}, jitterMs: 0 } as const;
+const source = { async listObjects(): Promise<R2ObjectPage> { return { files: [], cursor: null }; } };
+
+function setup(
+  put: (...args: any[]) => Promise<void> = async () => undefined,
+  head: () => Promise<any> = async () => ({ exists: true, size: 1, contentType: "application/octet-stream", etag: '"etag-1"' }),
+) {
+  const index = new SearchIndex(source, inertTimers);
+  const r2 = { put, head } as unknown as R2Client;
+  return { app: buildUploadRoutes(config, r2, index), index };
+}
+
+test("agent IDs encode exactly 40 bits as unambiguous Crockford Base32", () => {
+  assert.equal(generateAgentUploadId(new Uint8Array([0, 0, 0, 0, 0])), "A-00000000");
+  assert.equal(generateAgentUploadId(new Uint8Array([255, 255, 255, 255, 255])), "A-ZZZZZZZZ");
+  for (let i = 0; i < 100; i++) assert.match(generateAgentUploadId(), /^A-[0-9A-HJKMNP-TV-Z]{8}$/);
+  assert.throws(() => generateAgentUploadId(new Uint8Array(4)));
+});
+
+test("key prefixing preserves directories and unusual filenames", () => {
+  const id = "A-K7M9Q2DX";
+  assert.equal(prefixAgentKey("reports/final.pdf", id), "reports/A-K7M9Q2DX_final.pdf");
+  assert.equal(prefixAgentKey("README", id), "A-K7M9Q2DX_README");
+  assert.equal(prefixAgentKey("nested/.report", id), "nested/A-K7M9Q2DX_.report");
+  assert.equal(prefixAgentKey("资料/a #?.xml", id), "资料/A-K7M9Q2DX_a #?.xml");
+});
+
+test("stored-key validation enforces the 1024 UTF-8 byte limit after prefixing", async () => {
+  const { app, index } = setup();
+  const request = async (key: string) => app.request(`http://local/${encodeURIComponent(key)}`, {
+    method: "PUT", headers: { ...auth, "content-length": "0" }, body: "",
+  });
+
+  // A-XXXXXXXX_ is eleven ASCII bytes, leaving 1013 bytes for a create key.
+  assert.equal((await request("a".repeat(1013))).status, 201);
+  assert.equal((await request("a".repeat(1014))).status, 400);
+
+  // 337 three-byte CJK characters + two ASCII bytes = 1013 UTF-8 bytes.
+  assert.equal((await request(`${"界".repeat(337)}ab`)).status, 201);
+  assert.equal((await request(`${"界".repeat(337)}abc`)).status, 400);
+  index.dispose();
+});
+
+test("overwrite validates the supplied actual key at ASCII and Unicode byte boundaries", async () => {
+  const { app, index } = setup();
+  const overwrite = async (suffix: string) => {
+    const key = `A-K7M9Q2DX_${suffix}`;
+    return app.request(`http://local/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      headers: { ...auth, "content-length": "0", "x-allow-overwrite": "true" },
+      body: "",
+    });
+  };
+  assert.equal((await overwrite("a".repeat(1013))).status, 201);
+  assert.equal((await overwrite("a".repeat(1014))).status, 400);
+  assert.equal((await overwrite(`${"界".repeat(337)}ab`)).status, 201);
+  assert.equal((await overwrite(`${"界".repeat(337)}abc`)).status, 400);
+  index.dispose();
+});
+
+test("ordinary uploads generate distinct keys, conditionally create, and return identity", async () => {
+  const calls: any[][] = [];
+  const { app, index } = setup(async (...args) => { calls.push(args); });
+  const headers = { ...auth, "content-length": "3" };
+  const bodyBytes = new TextEncoder().encode("<x>");
+  const one = await app.request("http://local/reports/final.xml", { method: "PUT", headers, body: bodyBytes });
+  const two = await app.request("http://local/reports/final.xml", { method: "PUT", headers, body: bodyBytes });
+  assert.equal(one.status, 201); assert.equal(two.status, 201);
+  const a = await one.json() as any; const b = await two.json() as any;
+  assert.match(a.agentUploadId, /^A-[0-9A-HJKMNP-TV-Z]{8}$/);
+  assert.equal(a.requestedKey, "reports/final.xml");
+  assert.equal(a.key, `reports/${a.agentUploadId}_final.xml`);
+  assert.equal(a.contentType, "application/xml");
+  assert.equal(a.viewUrl, `https://files.example.test/view/reports/${a.agentUploadId}_final.xml`);
+  assert.notEqual(a.key, b.key);
+  assert.deepEqual(calls.map((call) => call[4]), [{ ifNoneMatch: true }, { ifNoneMatch: true }]);
+  index.dispose();
+});
+
+test("create requests cannot choose their own agent upload ID", async () => {
+  const { app, index } = setup();
+  const response = await app.request("http://local/A-K7M9Q2DX_report.pdf", {
+    method: "PUT", headers: { ...auth, "content-length": "1" }, body: "x",
+  });
+  const body = await response.json() as any;
+  assert.equal(response.status, 201);
+  assert.notEqual(body.agentUploadId, "A-K7M9Q2DX");
+  assert.equal(body.key, `${body.agentUploadId}_A-K7M9Q2DX_report.pdf`);
+  index.dispose();
+});
+
+test("overwrite requires the literal true header and an exact prefixed filename", async () => {
+  const calls: any[][] = [];
+  const { app, index } = setup(async (...args) => { calls.push(args); });
+  const base = { ...auth, "content-length": "1" };
+  for (const [path, value] of [["plain.txt", "true"], ["A-ILLEGAL1_plain.txt", "true"], ["A-K7M9Q2DX_plain.txt", "TRUE"]]) {
+    const res = await app.request(`http://local/${path}`, { method: "PUT", headers: { ...base, "x-allow-overwrite": value }, body: "x" });
+    assert.equal(res.status, 400);
+  }
+  const ok = await app.request("http://local/reports/A-K7M9Q2DX_plain.txt", { method: "PUT", headers: { ...base, "x-allow-overwrite": "true" }, body: "x" });
+  assert.equal(ok.status, 201);
+  const body = await ok.json() as any;
+  assert.equal(body.agentUploadId, "A-K7M9Q2DX");
+  assert.equal(body.requestedKey, "reports/A-K7M9Q2DX_plain.txt");
+  assert.deepEqual(calls[0][4], { ifMatch: '"etag-1"' });
+  index.dispose();
+});
+
+test("overwrite refuses to create a fabricated prefixed key", async () => {
+  let putCalled = false;
+  const { app, index } = setup(
+    async () => { putCalled = true; },
+    async () => ({ exists: false, size: null, contentType: null, etag: null }),
+  );
+  const res = await app.request("http://local/A-K7M9Q2DX_missing.pdf", {
+    method: "PUT",
+    headers: { ...auth, "content-length": "1", "x-allow-overwrite": "true" },
+    body: "x",
+  });
+  assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), { error: "object not found", key: "A-K7M9Q2DX_missing.pdf" });
+  assert.equal(putCalled, false);
+  index.dispose();
+});
+
+test("overwrite refuses an existing object when R2 supplies no ETag", async () => {
+  let putCalled = false;
+  const { app, index } = setup(
+    async () => { putCalled = true; },
+    async () => ({ exists: true, size: 1, contentType: "application/pdf", etag: null }),
+  );
+  const res = await app.request("http://local/A-K7M9Q2DX_report.pdf", {
+    method: "PUT",
+    headers: { ...auth, "content-length": "1", "x-allow-overwrite": "true" },
+    body: "x",
+  });
+  assert.equal(res.status, 409);
+  assert.equal(putCalled, false);
+  index.dispose();
+});
+
+test("conditional R2 failures map to sanitized retryable 409 responses", async () => {
+  for (const status of [409, 412]) {
+    const { app, index } = setup(async () => { throw new R2Error(status, "secret upstream body"); });
+    const res = await app.request("http://local/report.pdf", { method: "PUT", headers: { ...auth, "content-length": "1" }, body: "x" });
+    assert.equal(res.status, 409);
+    const body = await res.json() as any;
+    assert.deepEqual(Object.keys(body).sort(), ["error", "key", "retryable"]);
+    assert.equal(body.retryable, true); assert.match(body.key, /^A-[0-9A-HJKMNP-TV-Z]{8}_report\.pdf$/);
+    index.dispose();
+  }
+});
+
+test("overwrite precondition races return a clear retryable conflict", async () => {
+  const { app, index } = setup(async () => { throw new R2Error(409, "upstream conflict"); });
+  const res = await app.request("http://local/A-K7M9Q2DX_report.pdf", {
+    method: "PUT",
+    headers: { ...auth, "content-length": "1", "x-allow-overwrite": "true" },
+    body: "x",
+  });
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), {
+    error: "object changed during overwrite",
+    key: "A-K7M9Q2DX_report.pdf",
+    retryable: true,
+  });
+  index.dispose();
+});
+
+test("upload validation and bearer authentication enforce the contract", async () => {
+  const { app, index } = setup();
+  assert.equal((await app.request("http://local/a.pdf", { method: "PUT", headers: { "content-length": "1" }, body: "x" })).status, 401);
+  assert.equal((await app.request("http://local/a.pdf", { method: "PUT", headers: auth, body: "x" })).status, 411);
+  for (const length of ["-1", "1.5", "NaN", String(100 * 1024 * 1024 + 1)]) {
+    const status = length === String(100 * 1024 * 1024 + 1) ? 413 : 400;
+    assert.equal((await app.request("http://local/a.pdf", { method: "PUT", headers: { ...auth, "content-length": length }, body: "" })).status, status);
+  }
+  assert.equal((await app.request("http://local/folder/", { method: "PUT", headers: { ...auth, "content-length": "0" }, body: "" })).status, 400);
+  index.dispose();
+});
+
+test("XML is a first-class MIME type", () => {
+  assert.equal(guessContentType("report.xml"), "application/xml");
+  assert.equal(guessContentType("REPORT.XML"), "application/xml");
+});
+
+test("public discovery is correctly typed, complete, and contains no credential", async () => {
+  const app = buildDiscoveryRoutes(config);
+  const llms = await app.request("http://local/llms.txt");
+  assert.equal(llms.status, 200); assert.match(llms.headers.get("content-type") ?? "", /^text\/plain/);
+  const text = await llms.text();
+  for (const fragment of ["FILES_API_KEY", "/api/objects/", "Content-Length", "100 MiB", "X-Allow-Overwrite", "viewUrl", "/openapi.json", "/upload", "PDF", "Markdown", "TXT", "XML"]) assert.ok(text.includes(fragment), fragment);
+  assert.ok(!text.includes(config.apiKey));
+
+  const response = await app.request("http://local/openapi.json");
+  assert.equal(response.status, 200); assert.match(response.headers.get("content-type") ?? "", /^application\/json/);
+  const spec = await response.json() as any;
+  assert.equal(spec.openapi, "3.1.0"); assert.equal(spec.servers[0].url, config.publicBaseUrl);
+  assert.ok(spec.paths["/api/objects/{key}"].put); assert.ok(spec.paths["/api/objects/{key}"].get);
+  assert.ok(spec.paths["/api/objects/_index/rebuild"].post);
+  assert.ok(!JSON.stringify(spec).includes(config.apiKey));
+  assert.deepEqual(openApiDocument(config), spec);
+});

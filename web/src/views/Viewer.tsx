@@ -3,29 +3,9 @@ import { ApiError, presign, raw } from "../api";
 import { ViewerBreadcrumbs } from "../components/Breadcrumbs";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { LogoutButton } from "../components/LogoutButton";
-import { Badge, extOf } from "../components/FileRow";
+import { Badge } from "../components/FileRow";
 import { MarkdownPreview } from "../components/MarkdownPreview";
-
-const PDF_EXTS = new Set(["pdf"]);
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"]);
-const MARKDOWN_EXTS = new Set(["md", "markdown"]);
-const TEXT_EXTS = new Set([
-  "txt",
-  "json",
-  "csv",
-  "log",
-  "js",
-  "ts",
-  "jsx",
-  "tsx",
-  "py",
-  "yaml",
-  "yml",
-  "toml",
-  "html",
-  "css",
-  "sh",
-]);
+import { IMAGE_EXTS, MARKDOWN_EXTS, PDF_EXTS, TEXT_EXTS, extOf } from "../fileTypes";
 
 type Status =
   | { kind: "loading" }

@@ -28,3 +28,31 @@ test("listObjects omits delimiter, requests 1000 keys, and parses continuation",
   assert.equal(page.cursor, "next token");
   assert.deepEqual(page.files.map((entry) => entry.key), ["one/a.pdf", "two/b.pdf"]);
 });
+
+test("put signs create and overwrite preconditions", async () => {
+  const r2 = new R2Client({
+    r2AccountId: "account", r2AccessKeyId: "access", r2SecretAccessKey: "secret", r2Bucket: "bucket",
+  } as any);
+  const signedHeaders: Headers[] = [];
+  (r2 as any).client = {
+    async sign(url: string, init: RequestInit) {
+      signedHeaders.push(new Headers(init.headers));
+      return new Request(url, init);
+    },
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, { status: 200 });
+  try {
+    await r2.put("one.txt", new Uint8Array([1]), "text/plain", 1, { ifNoneMatch: true });
+    await r2.put("one.txt", new Uint8Array([2]), "text/plain", 1, { ifMatch: '"etag-1"' });
+    await r2.put("one.txt", new Uint8Array([3]), "text/plain", 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(signedHeaders[0].get("if-none-match"), "*");
+  assert.equal(signedHeaders[0].get("if-match"), null);
+  assert.equal(signedHeaders[1].get("if-match"), '"etag-1"');
+  assert.equal(signedHeaders[1].get("if-none-match"), null);
+  assert.equal(signedHeaders[2].get("if-match"), null);
+  assert.equal(signedHeaders[2].get("if-none-match"), null);
+});

@@ -10,7 +10,7 @@ A minimal, view-only web UI for a private Cloudflare R2 bucket (`discord-storage
 
 - **Stack:** Hono (Node) server + React SPA (Vite), npm workspaces (`server/`, `web/`), one Docker container, deployed on the owner's VPS behind traefik (traefik terminates TLS).
 - **S3 client:** `aws4fetch` (NOT `@aws-sdk/client-s3` — the AWS SDK has known R2 breakage with default `x-amz-checksum-*` headers, and is ~10 MB vs ~6 KB). ListObjectsV2 XML parsed with `fast-xml-parser`; normalize the single-item-not-array quirk.
-- **Bucket access:** bucket is/becomes **private**. PDFs/images are served to the browser via 5-minute presigned R2 URLs (`<img>`/`<iframe>` are CORS-exempt → zero bucket CORS config, zero VPS egress for big files). Markdown/text is proxied through `GET /api/raw/<key>` (2 MB cap) because SPA `fetch()` to R2 would need bucket CORS.
+- **Bucket access:** bucket is/becomes **private**. PDFs/images are served to the browser via 5-minute presigned R2 URLs (`<img>`/`<iframe>` are CORS-exempt → zero bucket CORS config, zero VPS egress for big files). Markdown, TXT, XML, and other text are proxied through `GET /api/raw/<key>` (2 MiB preview cap) because SPA `fetch()` to R2 would need bucket CORS.
 - **Auth (web):** stateless HMAC-signed session cookie (Hono signed cookies + `SESSION_SECRET`), 30-day expiry, `HttpOnly; Secure; SameSite=Strict`. PIN brute-force protection: constant-time compare, ~250 ms fixed delay per attempt, global exponential lockout after 5 failures.
 - **Auth (agents):** `Authorization: Bearer $API_KEY` on `/api/objects/*` only.
 - **Bucket search:** bucket-wide fuzzy filename/path search uses a lazy in-memory index. The first authenticated search performs a no-delimiter ListObjectsV2 scan (1,000 objects/page); successful agent uploads update the active index immediately. A single unref'd in-process timer reconciles after 24 hours (+ jitter), with bounded retry backoff. Rebuilds are atomic and preserve uploads that complete while a scan is in flight. This assumes one running app container; revisit persistent/shared indexing before multiple replicas or around 100,000 objects.
@@ -25,22 +25,36 @@ A minimal, view-only web UI for a private Cloudflare R2 bucket (`discord-storage
 | `GET /api/list?prefix=&cursor=` | cookie | `{folders[], files[{key,size,lastModified}], cursor}` |
 | `GET /api/search?q=&limit=` | cookie | Bucket-wide fuzzy search; query 1–200 chars, limit 1–100 (default 50) |
 | `GET /api/presign?key=&disposition=inline\|attachment` | cookie | 5-min presigned URL |
-| `GET /api/raw/<key…>` | cookie | Proxied text/markdown body, ≤2 MB |
-| `PUT /api/objects/<key…>` | bearer | Streaming upload → `201 {key, size, viewUrl}` |
+| `GET /api/raw/<key…>` | cookie | Proxied text body, ≤2 MiB |
+| `PUT /api/objects/<key…>` | bearer | Streaming create/overwrite → `201 {agentUploadId, requestedKey, key, size, contentType, viewUrl}` |
 | `POST /api/objects/_index/rebuild` | bearer | Starts an asynchronous search-index reconciliation → `202 {status}` |
+| `GET /llms.txt` · `GET /openapi.json` | — | Public agent instructions and OpenAPI 3.1 contract |
+| `GET /upload` | — | Public human-readable automated-upload guide |
 | `GET /healthz` | — | Healthcheck |
 
 ## Uploading as an agent
 
+Provision `FILES_BASE_URL=https://files.example.com` and `FILES_API_KEY=<secret>` in the agent environment. The key must never appear in a URL or published output. A suitable prompt is: “Upload the completed report here: `<url>`. Use the API credential available as `FILES_API_KEY`, follow `<url>/llms.txt`, and return the `viewUrl`.”
+
 ```bash
-curl -sS -X PUT "$FILES_BASE_URL/api/objects/papers/foo.pdf" \
+curl --globoff -sS -X PUT "$FILES_BASE_URL/api/objects/papers/final-report.pdf" \
   -H "Authorization: Bearer $FILES_API_KEY" \
   -H "Content-Type: application/pdf" \
-  --data-binary @foo.pdf
-# → {"key":"papers/foo.pdf","size":…,"viewUrl":"…/view/papers/foo.pdf"}
+  --data-binary @final-report.pdf
+# → {"agentUploadId":"A-K7M9Q2DX","requestedKey":"papers/final-report.pdf",
+#    "key":"papers/A-K7M9Q2DX_final-report.pdf","size":…,"contentType":"application/pdf",
+#    "viewUrl":"…/view/papers/A-K7M9Q2DX_final-report.pdf"}
 ```
 
-Or `./scripts/upload.sh <local-file> <bucket-key>` (auto-detects MIME, prints the viewUrl). Share the `viewUrl` — the human opens it after PIN login. Keys must not start with `/` or contain `..`; `Content-Length` is required (no chunked bodies — R2 rejects them).
+Every ordinary upload gets a server-generated `A-XXXXXXXX` ID (eight Crockford Base32 characters, 40 random bits) inserted immediately before the filename. Creates send `If-None-Match: *`; a generated-key collision returns retryable `409` and never replaces content. Deliberate replacement is allowed only by sending `X-Allow-Overwrite: true` to the exact previously returned key, which must already have a valid agent prefix. The overwrite preserves `agentUploadId` and does not generate another prefix. The server first HEAD-verifies that exact actual key and requires its current ETag: nonexistent objects return `404` without a PUT, and an existing object without an ETag returns `409`. The replacement PUT sends `If-Match` with that ETag; a concurrent modification or deletion returns retryable `409`, preventing a stale overwrite.
+
+`Content-Length` is required and uploads are capped at 100 MiB. Requested create keys may be at most 1,013 UTF-8 bytes because the stored key gains the 11-byte prefix; exact overwrite keys may be at most R2's 1,024-byte limit. Keys must be relative, end in a filename, and contain no control characters or `..` path segments.
+
+Use `./scripts/upload.sh <local-file> <requested-key>` for creates or `./scripts/upload.sh --overwrite <local-file> <exact-agent-prefixed-key>` for deliberate replacement. It safely encodes path segments, auto-detects MIME, and prints only `viewUrl`.
+
+PDF, Markdown, TXT, and XML are first-class formats; other types remain accepted. PDF uses inline presigning, Markdown renders sanitized HTML, and TXT/XML render as escaped plain text. Proxied text preview is limited to 2 MiB; larger objects remain downloadable. Agents should return `viewUrl` and may mention `agentUploadId` for search. Humans must log in to open the private link.
+
+The deployed discovery contract is `/llms.txt` plus `/openapi.json`, with `/upload` as the public readable guide and a link from login. Do not add `AGENTS.txt`; this `AGENTS.md` is repository guidance, not the deployed discovery surface.
 
 ## Development
 

@@ -1,16 +1,9 @@
 import type { CSSProperties } from "react";
 import { linkClick } from "../nav";
-
-const DOCUMENT_EXTS = new Set(["pdf", "md", "markdown", "txt", "doc", "docx", "rtf"]);
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"]);
+import { DOCUMENT_EXTS, IMAGE_EXTS, extOf } from "../fileTypes";
+export { extOf } from "../fileTypes";
 // Code (js/ts/py/json/yaml/…) and archives (zip/tar/gz/…) both render
 // ink-muted, which is also the fallback — no per-family sets needed.
-
-export function extOf(name: string): string {
-  const dot = name.lastIndexOf(".");
-  if (dot === -1 || dot === name.length - 1) return "";
-  return name.slice(dot + 1).toLowerCase();
-}
 
 /**
  * CSS color for a file family: documents accent petrol, images a quiet

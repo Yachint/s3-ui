@@ -498,6 +498,112 @@ input {
   justify-content: center;
 }
 
+.login-upload-link {
+  display: block;
+  margin-top: 20px;
+  color: var(--ink-muted);
+  font-size: 13px;
+  text-align: center;
+  text-decoration: none;
+}
+
+.login-upload-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* Public upload instructions */
+
+.upload-page {
+  max-width: 760px;
+}
+
+.upload-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0 32px;
+}
+
+.upload-wordmark {
+  color: var(--ink-muted);
+  text-decoration: none;
+}
+
+.upload-page h1 {
+  margin: 0 0 10px;
+  font-size: clamp(26px, 5vw, 36px);
+  line-height: 1.15;
+}
+
+.upload-lede {
+  margin: 0 0 36px;
+  color: var(--ink-muted);
+  font-size: 17px;
+}
+
+.upload-page section {
+  margin: 0 0 34px;
+}
+
+.upload-page h2 {
+  margin: 0 0 10px;
+  font-size: 19px;
+}
+
+.upload-page p {
+  margin: 0 0 14px;
+}
+
+.upload-page p code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.upload-example {
+  margin: 16px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.upload-example-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 4px 6px 4px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.upload-copy {
+  height: 32px;
+}
+
+.upload-example pre {
+  margin: 0;
+  padding: 16px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.upload-resources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding-top: 22px;
+  border-top: 1px solid var(--border);
+}
+
+.upload-resources a {
+  color: var(--accent);
+}
+
 /* Viewer */
 
 .viewer-frame {
