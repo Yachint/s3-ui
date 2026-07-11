@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
 import { ApiError, presign, raw } from "../api";
 import { ViewerBreadcrumbs } from "../components/Breadcrumbs";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { Badge, extOf } from "../components/FileRow";
+import { MarkdownPreview } from "../components/MarkdownPreview";
 
 const PDF_EXTS = new Set(["pdf"]);
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico"]);
@@ -31,7 +30,7 @@ type Status =
   | { kind: "loading" }
   | { kind: "pdf"; url: string }
   | { kind: "image"; url: string }
-  | { kind: "markdown"; html: string }
+  | { kind: "markdown"; source: string }
   | { kind: "text"; content: string }
   | { kind: "unsupported" }
   | { kind: "toolarge" }
@@ -70,8 +69,7 @@ export function Viewer({ objectKey }: { objectKey: string }) {
         }
         if (MARKDOWN_EXTS.has(ext)) {
           const text = await raw(objectKey);
-          const html = DOMPurify.sanitize(await marked.parse(text));
-          if (!cancelled) setStatus({ kind: "markdown", html });
+          if (!cancelled) setStatus({ kind: "markdown", source: text });
           return;
         }
         if (TEXT_EXTS.has(ext)) {
@@ -105,14 +103,31 @@ export function Viewer({ objectKey }: { objectKey: string }) {
     }
   }
 
+  async function handleOpenInNewTab() {
+    const newTab = window.open("", "_blank");
+    if (!newTab) return;
+    newTab.opener = null;
+    try {
+      const { url } = await presign(objectKey, "inline");
+      newTab.location.replace(url);
+    } catch {
+      newTab.close();
+    }
+  }
+
   return (
-    <div className="page">
+    <div className={`page${PDF_EXTS.has(ext) ? " page--pdf" : ""}`}>
       <div className="viewer-header">
         <div className="viewer-header-main">
           <ViewerBreadcrumbs parentPrefix={parentPrefix} filename={filename} />
         </div>
         <div className="top-bar-actions">
           <ThemeToggle />
+          {status.kind === "pdf" && (
+            <button type="button" className="btn" onClick={handleOpenInNewTab}>
+              Open in new tab
+            </button>
+          )}
           <button type="button" className="btn" onClick={handleDownload}>
             Download
           </button>
@@ -132,7 +147,7 @@ export function Viewer({ objectKey }: { objectKey: string }) {
       )}
 
       {status.kind === "markdown" && (
-        <div className="prose" dangerouslySetInnerHTML={{ __html: status.html }} />
+        <MarkdownPreview source={status.source} />
       )}
 
       {status.kind === "text" && <pre className="viewer-pre">{status.content}</pre>}

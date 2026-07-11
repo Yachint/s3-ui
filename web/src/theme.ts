@@ -14,6 +14,11 @@ export function getPreference(): ThemePreference {
 
 function applyResolved(theme: "light" | "dark") {
   document.documentElement.dataset.theme = theme;
+  window.dispatchEvent(new CustomEvent("s3-ui-theme-change", { detail: theme }));
+}
+
+export function getResolvedTheme(): "light" | "dark" {
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
 export function setPreference(pref: ThemePreference): void {
