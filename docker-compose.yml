@@ -1,0 +1,24 @@
+services:
+  s3-ui:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PORT: "8080"
+    networks:
+      - traefik
+    labels:
+      - "traefik.enable=true"
+      # CHANGE ME: set your real domain below, and make sure the entrypoint
+      # ("websecure") and certresolver ("letsencrypt") names match your
+      # traefik setup (traefik.yml / static config).
+      - "traefik.http.routers.s3-ui.rule=Host(`files.example.com`)"
+      - "traefik.http.routers.s3-ui.entrypoints=websecure"
+      - "traefik.http.routers.s3-ui.tls.certresolver=letsencrypt"
+      - "traefik.http.services.s3-ui.loadbalancer.server.port=8080"
+    # No published ports on purpose: traffic comes in only via the shared
+    # traefik network.
+
+networks:
+  traefik:
+    external: true

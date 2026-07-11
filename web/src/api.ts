@@ -87,7 +87,9 @@ export function login(username: string, pin: string): Promise<LoginResult> {
 }
 
 export function logout(): Promise<void> {
-  return request<void>("/api/auth/logout", { method: "POST" });
+  // Empty JSON body so the wrapper sends Content-Type: application/json —
+  // the server's CSRF gate rejects the POST without it.
+  return request<void>("/api/auth/logout", { method: "POST", body: "{}" });
 }
 
 const listCache = new Map<string, ListResult>();

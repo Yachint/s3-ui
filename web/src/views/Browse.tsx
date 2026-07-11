@@ -85,8 +85,10 @@ export function Browse({ prefix }: { prefix: string }) {
   async function handleLogout() {
     try {
       await logout();
-    } catch {
-      // ignore — navigate away regardless
+    } catch (err) {
+      // Navigate away regardless, but surface the failure — a failed logout
+      // means the session cookie was NOT invalidated.
+      console.error("Logout failed; session cookie may still be valid:", err);
     }
     navigate("/login");
   }

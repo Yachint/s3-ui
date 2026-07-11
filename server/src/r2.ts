@@ -132,10 +132,21 @@ export class R2Client {
     return `${this.baseUrl}/${encodeKeyPath(key)}`;
   }
 
+  // R2 error XML can echo credentials back (e.g. <AWSAccessKeyId> or a
+  // Credential= scope in signature-mismatch errors). Redact those patterns
+  // and truncate hard before the body ever reaches a log line. These bodies
+  // are for server logs only — never send them to clients.
   private async readErrorBody(res: Response): Promise<string> {
     try {
       const text = await res.text();
-      return text.slice(0, 500);
+      const redacted = text
+        .replace(
+          /<AWSAccessKeyId>[^<]*<\/AWSAccessKeyId>/gi,
+          "<AWSAccessKeyId>[redacted]</AWSAccessKeyId>"
+        )
+        .replace(/(Credential=)[^,&\s"'<]+/gi, "$1[redacted]")
+        .replace(/(AccessKeyId['":\s=]+)[A-Za-z0-9/+]{16,}/g, "$1[redacted]");
+      return redacted.slice(0, 200);
     } catch {
       return "";
     }

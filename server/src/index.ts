@@ -1,4 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { serve } from "@hono/node-server";
+import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { loadConfig } from "./config.js";
 import { R2Client } from "./r2.js";
@@ -49,6 +52,57 @@ app.notFound((c) => {
 });
 
 // B3: static serving mounts here
+// Serve the built SPA. STATIC_DIR is relative to the process CWD:
+// - Docker image: public/ sits next to server.js (default "./public")
+// - Local prod check: STATIC_DIR=web/dist node server/dist/server.js (repo root)
+// If the directory doesn't exist (tsx dev — Vite serves the SPA on :5173),
+// static serving is skipped entirely.
+const staticRoot = process.env.STATIC_DIR || "./public";
+if (existsSync(staticRoot)) {
+  // Cache policy must be set *before* serveStatic builds its response
+  // (its onFound hook fires after the Response object is created, too late
+  // to add headers). Vite emits content-hashed files under /assets/ — cache
+  // those forever; everything else (index.html included) is no-cache so
+  // deploys take effect immediately. API responses never reach this
+  // middleware: the /api sub-apps registered above terminate their chains.
+  app.use("*", async (c, next) => {
+    if (!c.req.path.startsWith("/api")) {
+      c.header(
+        "Cache-Control",
+        c.req.path.startsWith("/assets/")
+          ? "public, max-age=31536000, immutable"
+          : "no-cache"
+      );
+    }
+    await next();
+  });
+  app.use("*", serveStatic({ root: staticRoot }));
+
+  // SPA fallback: any unmatched GET that isn't /api/* or /healthz gets
+  // index.html so client-side routes (/login, /b/*, /view/*) deep-link.
+  // (/healthz never reaches here — its handler is registered above.)
+  const indexHtml = readFileSync(join(staticRoot, "index.html"), "utf8");
+  app.get("*", (c) => {
+    const path = c.req.path;
+    if (path === "/api" || path.startsWith("/api/")) {
+      return c.json({ error: "not found" }, 404);
+    }
+    // A missing hashed asset must be a real 404, never the index.html
+    // fallback: the cache middleware above already stamped this request
+    // immutable, and a 200 HTML body under /assets/ would be cached for a
+    // year in place of JS/CSS. Overwrite the header before responding so
+    // immutable only ever accompanies an actually-found asset.
+    if (path.startsWith("/assets/")) {
+      c.header("Cache-Control", "no-cache");
+      return c.text("not found", 404);
+    }
+    return c.html(indexHtml);
+  });
+} else {
+  console.log(
+    `[static] "${staticRoot}" not found — static serving disabled (dev mode; Vite serves the SPA)`
+  );
+}
 
 serve({ fetch: app.fetch, port: config.port }, (info) => {
   console.log(`Server running at http://localhost:${info.port}`);

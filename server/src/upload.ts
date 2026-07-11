@@ -43,6 +43,14 @@ function isValidObjectKey(key: string): boolean {
   if (!key) return false;
   if (key.startsWith("/")) return false;
   if (key.length > MAX_KEY_LENGTH) return false;
+  // NOTE: for path-derived keys this ".." check is effectively dead code —
+  // WHATWG URL normalization (Node/undici, and curl client-side too)
+  // collapses ".." segments, including %2e%2e, BEFORE routing, so a PUT to
+  // /api/objects/test/../evil.txt arrives here as "evil.txt" (silently
+  // rewritten, never rejected). That's not an escape (keys can't leave the
+  // bucket; bearer auth already covers all keys), just surprising. The check
+  // is kept because it IS live for query-param inputs that share this
+  // validation style (e.g. list prefix / presign key in api.ts).
   if (key.split("/").some((segment) => segment === "..")) return false;
   for (let i = 0; i < key.length; i++) {
     const code = key.charCodeAt(i);

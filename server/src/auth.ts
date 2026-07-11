@@ -101,6 +101,12 @@ export function buildAuthRoutes(config: Config): Hono {
   });
 
   app.post("/logout", (c) => {
+    // Same CSRF-hardening gate as login: cross-origin form posts can't send
+    // an application/json content type.
+    const contentType = c.req.header("content-type") ?? "";
+    if (!contentType.toLowerCase().includes("application/json")) {
+      return c.json({ error: "content-type must be application/json" }, 403);
+    }
     deleteCookie(c, SESSION_COOKIE, { path: "/" });
     return c.json({ ok: true });
   });

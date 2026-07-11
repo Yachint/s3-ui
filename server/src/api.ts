@@ -4,6 +4,11 @@ import type { Config } from "./config.js";
 import { R2Client, R2Error, guessContentType } from "./r2.js";
 import { requireSession } from "./auth.js";
 
+// The ".." checks below are live for QUERY-PARAM inputs (list ?prefix=,
+// presign ?key=), which reach us verbatim. For PATH-derived keys (the
+// /api/raw/* route) they're effectively dead: WHATWG URL normalization
+// collapses ".." segments (including %2e%2e) before routing, so ".." never
+// reaches the handler via a path.
 function isValidPrefix(prefix: string): boolean {
   if (prefix.startsWith("/")) return false;
   if (prefix.includes("..")) return false;
