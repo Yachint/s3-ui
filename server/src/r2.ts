@@ -27,6 +27,11 @@ export interface R2ListResult {
   cursor: string | null;
 }
 
+export interface R2ObjectPage {
+  files: R2File[];
+  cursor: string | null;
+}
+
 export interface PresignOptions {
   disposition?: "inline" | "attachment";
   contentType?: string;
@@ -196,6 +201,40 @@ export class R2Client {
       : null;
 
     return { folders, files, cursor: cursorOut };
+  }
+
+  // Lists every object (including objects below nested prefixes) one page at a
+  // time. Delimiter must be omitted: supplying "/" would collapse nested keys
+  // into CommonPrefixes and make a bucket-wide index incomplete.
+  async listObjects(cursor?: string | null): Promise<R2ObjectPage> {
+    const params: [string, string][] = [
+      ["list-type", "2"],
+      ["max-keys", "1000"],
+    ];
+    if (cursor) params.push(["continuation-token", cursor]);
+    const qs = params
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join("&");
+    const res = await this.client.fetch(`${this.baseUrl}/?${qs}`, { method: "GET" });
+    if (!res.ok) {
+      throw new R2Error(res.status, await this.readErrorBody(res));
+    }
+
+    const parsed = xmlParser.parse(await res.text());
+    const result = parsed?.ListBucketResult ?? {};
+    const files: R2File[] = asArray(result.Contents).map((c: any) => ({
+      key: String(c.Key),
+      size: Number(c.Size),
+      lastModified: String(c.LastModified),
+    }));
+    const isTruncated = result.IsTruncated === true || result.IsTruncated === "true";
+    if (isTruncated && !result.NextContinuationToken) {
+      throw new R2Error(502, "truncated listing missing continuation token");
+    }
+    return {
+      files,
+      cursor: isTruncated ? String(result.NextContinuationToken) : null,
+    };
   }
 
   async presign(

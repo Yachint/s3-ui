@@ -8,6 +8,7 @@ import { R2Client } from "./r2.js";
 import { buildAuthRoutes } from "./auth.js";
 import { buildApiRoutes } from "./api.js";
 import { buildUploadRoutes } from "./upload.js";
+import { SearchIndex } from "./searchIndex.js";
 
 let config;
 try {
@@ -18,6 +19,7 @@ try {
 }
 
 const r2 = new R2Client(config);
+const searchIndex = new SearchIndex(r2);
 
 const app = new Hono();
 
@@ -38,8 +40,8 @@ app.get("/healthz", (c) => c.text("ok"));
 // more specific "/api/auth" and "/api/objects" mounts must be registered
 // before the broader "/api" mount.
 app.route("/api/auth", buildAuthRoutes(config));
-app.route("/api/objects", buildUploadRoutes(config, r2));
-app.route("/api", buildApiRoutes(config, r2));
+app.route("/api/objects", buildUploadRoutes(config, r2, searchIndex));
+app.route("/api", buildApiRoutes(config, r2, searchIndex));
 
 // No CORS headers anywhere by design — the SPA is same-origin and the
 // upload API is consumed server-side/CLI, never from a browser origin.
@@ -104,6 +106,23 @@ if (existsSync(staticRoot)) {
   );
 }
 
-serve({ fetch: app.fetch, port: config.port }, (info) => {
+const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
   console.log(`Server running at http://localhost:${info.port}`);
 });
+
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[server] ${signal} received, shutting down`);
+  searchIndex.dispose();
+  server.close((err) => {
+    if (err) {
+      console.error("[server] shutdown failed", err);
+      process.exitCode = 1;
+    }
+  });
+}
+
+process.once("SIGINT", () => shutdown("SIGINT"));
+process.once("SIGTERM", () => shutdown("SIGTERM"));

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ApiError, presign, raw } from "../api";
 import { ViewerBreadcrumbs } from "../components/Breadcrumbs";
 import { ThemeToggle } from "../components/ThemeToggle";
+import { LogoutButton } from "../components/LogoutButton";
 import { Badge, extOf } from "../components/FileRow";
 import { MarkdownPreview } from "../components/MarkdownPreview";
 
@@ -131,6 +132,7 @@ export function Viewer({ objectKey }: { objectKey: string }) {
           <button type="button" className="btn" onClick={handleDownload}>
             Download
           </button>
+          <LogoutButton />
         </div>
       </div>
 

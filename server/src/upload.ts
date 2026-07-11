@@ -3,6 +3,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Config } from "./config.js";
 import { R2Client, R2Error, guessContentType } from "./r2.js";
+import type { SearchIndex } from "./searchIndex.js";
 
 const MAX_KEY_LENGTH = 1024;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100MB
@@ -75,10 +76,18 @@ function handleR2Error(c: Context, err: unknown) {
   return c.json({ error: "internal error" }, 500);
 }
 
-export function buildUploadRoutes(config: Config, r2: R2Client): Hono {
+export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: SearchIndex): Hono {
   const app = new Hono();
 
   app.use("*", bearerAuth(config));
+
+  app.post("/_index/rebuild", (c) => {
+    const rebuild = searchIndex.startRebuild();
+    void rebuild.completion.catch((err) => {
+      console.error("[search] manual index rebuild failed", err);
+    });
+    return c.json({ status: rebuild.status }, 202);
+  });
 
   app.put("/:path{.+}", async (c) => {
     const wildcard = c.req.param("path") ?? "";
@@ -110,6 +119,12 @@ export function buildUploadRoutes(config: Config, r2: R2Client): Hono {
     } catch (err) {
       return handleR2Error(c, err);
     }
+
+    searchIndex.upsert({
+      key,
+      size: contentLength,
+      lastModified: new Date().toISOString(),
+    });
 
     const viewUrl = `${config.publicBaseUrl}/view/${encodeKeyPath(key)}`;
     return c.json({ key, size: contentLength, contentType, viewUrl }, 201);

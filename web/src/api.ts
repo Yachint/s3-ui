@@ -10,6 +10,14 @@ export type ListResult = {
   cursor: string | null;
 };
 export type PresignResult = { url: string; expiresAt: string };
+export type SearchEntry = FileEntry & { name: string; path: string };
+export type SearchResult = {
+  query: string;
+  total: number;
+  results: SearchEntry[];
+  indexedAt: string;
+  objectCount: number;
+};
 export type LoginResult = { ok: true } | { error: string; retryAfterSeconds?: number };
 
 // App.tsx registers its `navigate` function here on mount so this module can
@@ -109,6 +117,53 @@ export async function list(prefix: string, cursor: string | null = null): Promis
   const result = await request<ListResult>(`/api/list?${params.toString()}`);
   listCache.set(cacheKey(prefix, cursor), result);
   return result;
+}
+
+export function search(query: string, signal?: AbortSignal): Promise<SearchResult> {
+  const params = new URLSearchParams({ q: query, limit: "50" });
+  return request<SearchResult>(`/api/search?${params.toString()}`, { signal });
+}
+
+export type DebouncedSearchCallbacks = {
+  onStart: (query: string) => void;
+  onSuccess: (result: SearchResult) => void;
+  onError: (error: unknown) => void;
+};
+
+/**
+ * Schedule one global search and return a cleanup function suitable for a
+ * React effect. Cleanup suppresses both queued and in-flight responses.
+ */
+export function scheduleSearch(
+  rawQuery: string,
+  callbacks: DebouncedSearchCallbacks,
+  delayMs = 250,
+  execute: typeof search = search,
+): () => void {
+  const query = rawQuery.trim();
+  if (!query) return () => {};
+
+  let active = true;
+  let controller: AbortController | null = null;
+  const timer = globalThis.setTimeout(() => {
+    if (!active) return;
+    controller = new AbortController();
+    callbacks.onStart(query);
+    execute(query, controller.signal).then(
+      (result) => {
+        if (active) callbacks.onSuccess(result);
+      },
+      (error) => {
+        if (active && !controller?.signal.aborted) callbacks.onError(error);
+      },
+    );
+  }, delayMs);
+
+  return () => {
+    active = false;
+    globalThis.clearTimeout(timer);
+    controller?.abort();
+  };
 }
 
 export function presign(key: string, disposition: "inline" | "attachment"): Promise<PresignResult> {

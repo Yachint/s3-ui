@@ -110,19 +110,24 @@ export function FileRow({
   isFolder,
   size,
   lastModified,
+  detail,
 }: {
   name: string;
   href: string;
   isFolder: boolean;
   size?: number;
   lastModified?: string;
+  detail?: string;
 }) {
   return (
     <a className="row" href={href} onClick={(e) => linkClick(e, href)}>
       <span className="row-icon">
         <Badge name={name} isFolder={isFolder} />
       </span>
-      <span className={isFolder ? "row-name" : "row-name mono"}>{name}</span>
+      <span className="row-primary">
+        <span className={isFolder ? "row-name" : "row-name mono"}>{name}</span>
+        {detail !== undefined && <span className="row-detail mono">{detail || "Bucket root"}</span>}
+      </span>
       <span className="row-size mono">{isFolder ? "" : humanizeSize(size ?? 0)}</span>
       <span className="row-date mono">{isFolder ? "" : humanizeDate(lastModified ?? "")}</span>
     </a>
