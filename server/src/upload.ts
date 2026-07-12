@@ -74,6 +74,15 @@ function isValidFilename(filename: string): boolean {
   return true;
 }
 
+function automaticUploadError(
+  c: Context,
+  error: string,
+  code: string,
+  hint: string,
+) {
+  return c.json({ error, code, hint }, 400);
+}
+
 function decodeKeyFromWildcard(wildcard: string): string {
   return wildcard
     .split("/")
@@ -280,10 +289,31 @@ export function buildAutomaticUploadRoutes(config: Config, r2: R2Client, searchI
     }
 
     const encodedFilename = c.req.header("x-filename");
-    if (!encodedFilename) return c.json({ error: "x-filename header is required" }, 400);
+    if (!encodedFilename) {
+      return automaticUploadError(
+        c,
+        "x-filename header is required",
+        "FILENAME_REQUIRED",
+        "Send X-Filename with one filename, for example final-report.pdf.",
+      );
+    }
     const originalFilename = decodeFilenameHeader(encodedFilename);
-    if (originalFilename === null) return c.json({ error: "x-filename is not valid percent-encoded UTF-8" }, 400);
-    if (!isValidFilename(originalFilename)) return c.json({ error: "invalid filename" }, 400);
+    if (originalFilename === null) {
+      return automaticUploadError(
+        c,
+        "x-filename is not valid percent-encoded UTF-8",
+        "FILENAME_ENCODING_INVALID",
+        "Use a plain ASCII filename or percent-encode the UTF-8 filename exactly once.",
+      );
+    }
+    if (!isValidFilename(originalFilename)) {
+      return automaticUploadError(
+        c,
+        "invalid filename",
+        "INVALID_FILENAME",
+        "X-Filename must be one filename, not a path; remove slashes, backslashes, control characters, and dot-only names.",
+      );
+    }
 
     const lengthResult = validatedContentLength(c);
     if (typeof lengthResult !== "number") return lengthResult;
@@ -294,7 +324,14 @@ export function buildAutomaticUploadRoutes(config: Config, r2: R2Client, searchI
     const requestedKey = `${directory}${originalFilename}`;
     const agentUploadId = generateAgentUploadId();
     const key = prefixAgentKey(requestedKey, agentUploadId);
-    if (!isValidObjectKey(key)) return c.json({ error: "invalid filename" }, 400);
+    if (!isValidObjectKey(key)) {
+      return automaticUploadError(
+        c,
+        "invalid filename",
+        "FILENAME_TOO_LONG",
+        "Shorten X-Filename so the server-assigned stored key is at most 1024 UTF-8 bytes.",
+      );
+    }
 
     const contentType = uploadContentType(c, key);
     const failure = await putAndIndex(c, r2, searchIndex, key, contentType, contentLength, { ifNoneMatch: true }, "create", now);

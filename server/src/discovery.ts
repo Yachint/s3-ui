@@ -18,7 +18,7 @@ export function buildDiscoveryRoutes(config: Config): Hono {
 
 Preferred workflow: POST the file to /api/uploads. Do not choose or invent a bucket path; the server assigns one.
 
-Authentication: set FILES_API_KEY in the agent's secret environment and send Authorization: Bearer $FILES_API_KEY. Never put the key in a URL or published output.
+Authentication: make FILES_API_KEY available through the agent platform's secret or environment mechanism and send Authorization: Bearer $FILES_API_KEY. Never paste the key into a URL, publish it, or include it in the returned answer.
 
 Upload a file:
   curl --globoff -sS -X POST "${base}/api/uploads" \\
@@ -27,11 +27,13 @@ Upload a file:
     -H "Content-Type: application/pdf" \\
     --data-binary @final-report.pdf
 
-X-Filename is required and must be a filename, not a path. Percent-encode Unicode or reserved characters. Content-Length is required (curl supplies it for --data-binary). Maximum size is 100 MiB. PDF, Markdown, TXT, and XML are first-class report formats; other file types are accepted.
+X-Filename is required and must be a filename, not a path. Use a normal ASCII filename for the simplest workflow. For Unicode or reserved characters, percent-encode the filename's UTF-8 bytes exactly once (for example, résumé.pdf becomes r%C3%A9sum%C3%A9.pdf). Content-Length is required (curl supplies it for --data-binary). Maximum size is 100 MiB. PDF, Markdown, TXT, and XML are first-class report formats; other file types are accepted.
 
 The server chooses a UTC monthly path such as agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf. A successful response is HTTP 201 JSON with agentUploadId, originalFilename, requestedKey, key, size, contentType, and viewUrl. Return viewUrl to the user (and optionally agentUploadId for search).
 
 Automatic uploads are atomic and never overwrite existing content. A rare generated-ID collision returns retryable HTTP 409. Advanced callers may choose a path with PUT /api/objects/{key}. To deliberately replace a prior agent upload, PUT to its exact returned key and send X-Allow-Overwrite: true. Replacement uses the current ETag so concurrent changes return retryable HTTP 409.
+
+Retry discipline: retry only when the JSON response contains retryable: true. Use exponential backoff and stop after 3 retries. Do not retry authentication, validation, or file-size errors. Upload multiple files sequentially unless the user explicitly requests otherwise.
 
 Humans must sign in to open viewUrl. Human-readable instructions: ${base}/upload
 OpenAPI 3.1 contract: ${base}/openapi.json
@@ -52,17 +54,17 @@ export function openApiDocument(config: Config): Record<string, unknown> {
       "/api/uploads": {
         post: {
           summary: "Upload a file without choosing a storage path (preferred)",
-          description: "The server assigns an agent-uploads/YYYY/MM path and creates the object atomically. Do not send X-Allow-Overwrite.",
+          description: "The server assigns an agent-uploads/YYYY/MM path and creates the object atomically. Do not send X-Allow-Overwrite. Provision the bearer token through the agent platform's secret or environment mechanism; never put it in a URL or returned answer. Retry only responses containing retryable: true, with exponential backoff and at most 3 retries. Do not retry authentication, validation, or size errors; upload files sequentially unless explicitly instructed otherwise.",
           security: bearer,
           parameters: [
-            { name: "X-Filename", in: "header", required: true, description: "A single filename, not a path. Percent-encode UTF-8 or reserved characters.", schema: { type: "string" } },
+            { name: "X-Filename", in: "header", required: true, description: "A single filename, not a path. Plain ASCII is preferred. Percent-encode the filename's UTF-8 bytes exactly once for Unicode or reserved characters (for example, résumé.pdf becomes r%C3%A9sum%C3%A9.pdf).", schema: { type: "string" } },
             { name: "Content-Length", in: "header", required: true, schema: { type: "integer", minimum: 0, maximum: 104857600 } },
             { name: "Content-Type", in: "header", required: false, schema: { type: "string" } },
           ],
           requestBody: { required: true, content: { "application/octet-stream": { schema: { type: "string", format: "binary" } }, "application/pdf": { schema: { type: "string", format: "binary" } }, "text/markdown": { schema: { type: "string" } }, "text/plain": { schema: { type: "string" } }, "application/xml": { schema: { type: "string" } } } },
           responses: {
             "201": { description: "Stored in the server-assigned namespace", content: { "application/json": { schema: { $ref: "#/components/schemas/AutomaticUploadResult" } } } },
-            "400": { $ref: "#/components/responses/Error" }, "401": { $ref: "#/components/responses/Error" }, "409": { description: "Generated-key collision; retry the request", content: { "application/json": { schema: { $ref: "#/components/schemas/ConditionalError" } } } }, "411": { $ref: "#/components/responses/Error" }, "413": { $ref: "#/components/responses/Error" }, "500": { $ref: "#/components/responses/Error" }, "502": { $ref: "#/components/responses/Error" },
+            "400": { description: "Filename or request validation failed; code and hint describe how to correct filename failures", content: { "application/json": { schema: { oneOf: [{ $ref: "#/components/schemas/ValidationError" }, error] } } } }, "401": { $ref: "#/components/responses/Error" }, "409": { description: "Generated-key collision; retry the request with exponential backoff (maximum 3 retries)", content: { "application/json": { schema: { $ref: "#/components/schemas/ConditionalError" } } } }, "411": { $ref: "#/components/responses/Error" }, "413": { $ref: "#/components/responses/Error" }, "500": { $ref: "#/components/responses/Error" }, "502": { $ref: "#/components/responses/Error" },
           },
         },
       },
@@ -134,6 +136,7 @@ export function openApiDocument(config: Config): Record<string, unknown> {
       schemas: {
         UploadResult: { type: "object", required: ["agentUploadId", "requestedKey", "key", "size", "contentType", "viewUrl"], properties: { agentUploadId: { type: "string", pattern: "^A-[0-9A-HJKMNP-TV-Z]{8}$" }, requestedKey: { type: "string" }, key: { type: "string" }, size: { type: "integer" }, contentType: { type: "string" }, viewUrl: { type: "string", format: "uri" } } },
         AutomaticUploadResult: { allOf: [{ $ref: "#/components/schemas/UploadResult" }, { type: "object", required: ["originalFilename"], properties: { originalFilename: { type: "string" } } }] },
+        ValidationError: { type: "object", required: ["error", "code", "hint"], properties: { error: { type: "string" }, code: { type: "string", enum: ["FILENAME_REQUIRED", "FILENAME_ENCODING_INVALID", "INVALID_FILENAME", "FILENAME_TOO_LONG"] }, hint: { type: "string" } } },
         KeyError: { type: "object", required: ["error", "key"], properties: { error: { type: "string" }, key: { type: "string" } } },
         ConditionalError: { type: "object", required: ["error", "key"], properties: { error: { type: "string", enum: ["object already exists", "object cannot be safely overwritten", "object changed during overwrite"] }, key: { type: "string" }, retryable: { type: "boolean" } } },
       },

@@ -4,6 +4,8 @@ import test from "node:test";
 
 import { routeKind } from "../src/routes.ts";
 import {
+  RETRY_POLICY,
+  UNICODE_FILENAME_EXAMPLE,
   UPLOAD_LINK_LABEL,
   UPLOAD_PATH,
   UPLOAD_RESOURCES,
@@ -56,4 +58,27 @@ test("copy feedback changes state and is announced politely", async () => {
   assert.equal(copyLabel(true), "Copied");
   const source = await readFile(new URL("../src/views/Upload.tsx", import.meta.url), "utf8");
   assert.match(source, /aria-live="polite"/);
+});
+
+test("public guide makes credentials, filename encoding, and retries unambiguous", async () => {
+  assert.deepEqual(RETRY_POLICY, {
+    maximumRetries: 3,
+    sequential: true,
+    retryableField: "retryable",
+  });
+  assert.equal(UNICODE_FILENAME_EXAMPLE, "résumé.pdf → r%C3%A9sum%C3%A9.pdf");
+
+  const source = await readFile(new URL("../src/views/Upload.tsx", import.meta.url), "utf8");
+  assert.match(source, /agent platform's secure secret or environment mechanism/);
+  assert.match(source, /Never put it in a URL, publish it, or include it in the agent's returned answer/);
+  assert.match(source, /ordinary ASCII basename/);
+  assert.match(source, /percent-encode the filename once as UTF-8/);
+  assert.match(source, /Do not encode an already encoded value again/);
+  assert.match(source, /Retry only when the response contains/);
+  assert.match(source, /exponential backoff/);
+  assert.match(source, /at most.*retries after the initial attempt/);
+  assert.match(source, /upload multiple files sequentially/);
+  assert.match(source, /Do not retry authentication, filename validation, or file-size errors/);
+  assert.match(source, /Filename errors include a structured/);
+  assert.match(source, /not installed on, or provided by, the public website/);
 });

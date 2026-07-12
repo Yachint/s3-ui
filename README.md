@@ -50,14 +50,14 @@ The container serves the SPA and API on port 8080 (no published ports — traefi
 
 ## Uploading as an agent
 
-Provision these variables in the agent's secret environment:
+Provision these variables through the agent platform's secure secret or environment mechanism:
 
 ```text
 FILES_BASE_URL=https://files.example.com
 FILES_API_KEY=<secret>
 ```
 
-The deployed service publishes unauthenticated discovery resources at `/api` (a small service manifest), `/llms.txt` (agent-first instructions), `/openapi.json` (OpenAPI 3.1), and `/upload` (the readable guide). The initial HTML and HTML responses also advertise the discovery documents. The API key must never be placed in a URL or published output.
+The deployed service publishes unauthenticated discovery resources at `/api` (a small service manifest), `/llms.txt` (agent-first instructions), `/openapi.json` (OpenAPI 3.1), and `/upload` (the readable guide). The initial HTML and HTML responses also advertise the discovery documents. Never place the API key in a URL, publish it, or include it in the agent's returned answer.
 
 For an ordinary upload, **do not choose or invent a bucket path**. Send the file to `POST /api/uploads` with its basename in `X-Filename`; the server organizes it under a UTC monthly namespace and generates a 40-bit Crockford Base32 ID:
 
@@ -66,7 +66,7 @@ filename: final-report.pdf
 stored:   agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf
 ```
 
-`X-Filename` is required and must be one basename, not a path. Plain ASCII may be sent directly; percent-encode Unicode or reserved characters as UTF-8. The server decodes the value once and rejects malformed encoding, empty/dot names, slashes, backslashes, and control characters rather than silently rewriting them. `Content-Length` is required (curl supplies it for `--data-binary`), uploads may be at most 100 MiB, and the final stored key may be at most 1,024 UTF-8 bytes.
+`X-Filename` is required and must be one basename, not a path. Use a normal ASCII filename for the simplest workflow. For Unicode or reserved characters, encode the filename to UTF-8 bytes and percent-encode each non-ASCII or reserved byte exactly once; for example, `résumé.pdf` becomes `r%C3%A9sum%C3%A9.pdf`. Do not encode an already encoded value again. The server decodes once and rejects malformed encoding, empty/dot names, slashes, backslashes, and control characters rather than silently rewriting them. Filename failures include a stable `code` and corrective `hint`; other request-validation errors retain the general error shape. `Content-Length` is required (curl supplies it for `--data-binary`), uploads may be at most 100 MiB, and the final stored key may be at most 1,024 UTF-8 bytes.
 
 ```bash
 curl --globoff -sS -X POST "$FILES_BASE_URL/api/uploads" \
@@ -80,9 +80,9 @@ curl --globoff -sS -X POST "$FILES_BASE_URL/api/uploads" \
 #    "contentType":"application/pdf","viewUrl":"…/view/agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf"}
 ```
 
-Automatic uploads use an atomic create-only R2 request, reject overwrite headers, and never replace existing content. A rare generated-ID collision returns retryable HTTP 409. Return `viewUrl` to the user and optionally mention `agentUploadId` for search.
+Automatic uploads use an atomic create-only R2 request, reject overwrite headers, and never replace existing content. A rare generated-ID collision returns retryable HTTP 409. Retry only when the JSON response contains `retryable: true`, using exponential backoff and at most three retries after the initial attempt. Never retry authentication, filename-validation, or file-size failures, and upload multiple files sequentially unless the user explicitly requests otherwise. The application defines no upload rate limit, but agents must still respect upstream limits and HTTP responses. Return `viewUrl` to the user and optionally mention `agentUploadId` for search.
 
-The helper auto-detects MIME, safely encodes names and keys, and prints only `viewUrl`. Its four modes are:
+For an agent running inside this repository, the local helper auto-detects MIME, safely encodes names and keys, and prints only `viewUrl`. It is not available merely by visiting the deployed website; public agents should follow `/llms.txt`. Its four modes are:
 
 ```bash
 # Automatic upload using the local basename:

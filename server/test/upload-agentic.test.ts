@@ -72,6 +72,41 @@ test("automatic filename decoding accepts encoded UTF-8 once and rejects paths o
   index.dispose();
 });
 
+test("automatic filename failures are structured, stable, actionable, and sanitized", async () => {
+  const { app, index } = setupAutomatic();
+  const upload = (filename?: string) => app.request("http://local/", {
+    method: "POST",
+    headers: { ...auth, ...(filename === undefined ? {} : { "x-filename": filename }), "content-length": "0" },
+    body: "",
+  });
+  const cases = [
+    [undefined, "x-filename header is required", "FILENAME_REQUIRED"],
+    ["%E0%A4%A", "x-filename is not valid percent-encoded UTF-8", "FILENAME_ENCODING_INVALID"],
+    ["private%2Fsecret.pdf", "invalid filename", "INVALID_FILENAME"],
+  ] as const;
+  for (const [filename, error, code] of cases) {
+    const response = await upload(filename);
+    assert.equal(response.status, 400);
+    const body = await response.json() as any;
+    assert.equal(body.error, error);
+    assert.equal(body.code, code);
+    assert.equal(typeof body.hint, "string");
+    assert.ok(body.hint.length > 10);
+    if (filename) assert.ok(!JSON.stringify(body).includes(filename));
+  }
+
+  const now = new Date();
+  const directory = `agent-uploads/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, "0")}/`;
+  const maxFilenameBytes = 1024 - Buffer.byteLength(directory) - 11;
+  const tooLong = await upload("x".repeat(maxFilenameBytes + 1));
+  const tooLongBody = await tooLong.json() as any;
+  assert.equal(tooLong.status, 400);
+  assert.equal(tooLongBody.error, "invalid filename");
+  assert.equal(tooLongBody.code, "FILENAME_TOO_LONG");
+  assert.ok(!JSON.stringify(tooLongBody).includes("x".repeat(100)));
+  index.dispose();
+});
+
 test("automatic uploads enforce auth, length, key size, overwrite, and collision rules", async () => {
   const collision = setupAutomatic(async () => { throw new R2Error(412, "secret"); });
   await collision.index.search("warm");
@@ -274,7 +309,8 @@ test("public discovery is correctly typed, complete, and contains no credential"
   const llms = await app.request("http://local/llms.txt");
   assert.equal(llms.status, 200); assert.match(llms.headers.get("content-type") ?? "", /^text\/plain/);
   const text = await llms.text();
-  for (const fragment of ["FILES_API_KEY", "POST", "/api/uploads", "Do not choose or invent", "/api/objects/", "Content-Length", "100 MiB", "X-Allow-Overwrite", "viewUrl", "/openapi.json", "/upload", "PDF", "Markdown", "TXT", "XML"]) assert.ok(text.includes(fragment), fragment);
+  for (const fragment of ["FILES_API_KEY", "secret or environment mechanism", "POST", "/api/uploads", "Do not choose or invent", "/api/objects/", "Content-Length", "100 MiB", "X-Allow-Overwrite", "viewUrl", "/openapi.json", "/upload", "PDF", "Markdown", "TXT", "XML", "percent-encode", "exactly once", "r%C3%A9sum%C3%A9.pdf", "retryable: true", "exponential backoff", "3 retries", "sequentially"] ) assert.ok(text.includes(fragment), fragment);
+  assert.ok(!text.includes("scripts/upload.sh"));
   assert.ok(!text.includes(config.apiKey));
 
   const response = await app.request("http://local/openapi.json");
@@ -282,6 +318,14 @@ test("public discovery is correctly typed, complete, and contains no credential"
   const spec = await response.json() as any;
   assert.equal(spec.openapi, "3.1.0"); assert.equal(spec.servers[0].url, config.publicBaseUrl);
   assert.ok(spec.paths["/api/uploads"].post);
+  assert.match(spec.paths["/api/uploads"].post.description, /secret or environment mechanism/);
+  assert.match(spec.paths["/api/uploads"].post.description, /at most 3 retries/);
+  const filenameParameter = spec.paths["/api/uploads"].post.parameters.find((parameter: any) => parameter.name === "X-Filename");
+  assert.match(filenameParameter.description, /percent-encode/i);
+  assert.match(filenameParameter.description, /exactly once/);
+  assert.ok(!JSON.stringify(spec).includes("scripts/upload.sh"));
+  assert.equal(spec.components.schemas.ValidationError.required.join(","), "error,code,hint");
+  assert.deepEqual(spec.components.schemas.ValidationError.properties.code.enum, ["FILENAME_REQUIRED", "FILENAME_ENCODING_INVALID", "INVALID_FILENAME", "FILENAME_TOO_LONG"]);
   assert.ok(spec.paths["/api/objects/{key}"].put); assert.ok(spec.paths["/api/objects/{key}"].get);
   assert.ok(spec.paths["/api/objects/_index/rebuild"].post);
   assert.ok(!JSON.stringify(spec).includes(config.apiKey));

@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { ThemeToggle } from "../components/ThemeToggle";
-import { UPLOAD_RESOURCES, copyLabel, uploadExamples } from "../uploadContract";
+import {
+  RETRY_POLICY,
+  UNICODE_FILENAME_EXAMPLE,
+  UPLOAD_RESOURCES,
+  copyLabel,
+  uploadExamples,
+} from "../uploadContract";
 
 function CopyButton({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
@@ -57,11 +63,11 @@ export function Upload() {
       <section>
         <h2>One-step upload</h2>
         <p>
-          Provide the API key through the agent's secret environment as <code>FILES_API_KEY</code>. Never put it in a URL or published output.
+          Supply <code>FILES_API_KEY</code> through the agent platform's secure secret or environment mechanism. Never put it in a URL, publish it, or include it in the agent's returned answer.
         </p>
         <CodeExample label="Recommended upload" code={examples.automatic} />
         <p>
-          Curl supplies the required <code>Content-Length</code>. Files may be up to 100 MiB. PDF, Markdown, TXT, and XML have first-class preview support; other file types are accepted too.
+          Use an ordinary ASCII basename such as <code>final-report.pdf</code> whenever possible. Curl supplies the required <code>Content-Length</code>. Files may be up to 100 MiB. PDF, Markdown, TXT, and XML have first-class preview support; other file types are accepted too.
         </p>
       </section>
 
@@ -75,8 +81,24 @@ export function Upload() {
         </p>
       </section>
 
+      <section>
+        <h2>If an upload fails</h2>
+        <p>
+          Read the JSON response. Filename errors include a structured <code>code</code> and <code>hint</code> explaining how to correct the filename. Do not retry authentication, filename validation, or file-size errors.
+        </p>
+        <p>
+          Retry only when the response contains <code>{`${RETRY_POLICY.retryableField}: true`}</code>. Use exponential backoff with at most {RETRY_POLICY.maximumRetries} retries after the initial attempt, and upload multiple files sequentially unless the user explicitly requests otherwise.
+        </p>
+      </section>
+
       <details className="upload-advanced">
-        <summary>Advanced: custom paths and replacement</summary>
+        <summary>Advanced: unusual filenames, custom paths, and replacement</summary>
+        <p>
+          For Unicode or reserved characters, percent-encode the filename once as UTF-8 before placing it in <code>X-Filename</code>. For example: <code>{UNICODE_FILENAME_EXAMPLE}</code>. Do not encode an already encoded value again.
+        </p>
+        <p>
+          When working from this project's repository, the local <code>scripts/upload.sh</code> helper performs this encoding automatically. It is not installed on, or provided by, the public website.
+        </p>
         <p>
           Use keyed PUT only when you explicitly need a custom folder. The server still adds the agent ID and never replaces an existing object.
         </p>

@@ -1,6 +1,12 @@
 export const UPLOAD_PATH = "/upload";
 export const UPLOAD_LINK_LABEL = "Automated uploads";
 export const UPLOAD_RESOURCES = ["/llms.txt", "/openapi.json", "/login"] as const;
+export const UNICODE_FILENAME_EXAMPLE = "résumé.pdf → r%C3%A9sum%C3%A9.pdf";
+export const RETRY_POLICY = {
+  maximumRetries: 3,
+  sequential: true,
+  retryableField: "retryable",
+} as const;
 
 export function uploadExamples(base: string): { automatic: string; keyed: string; overwrite: string } {
   return {
