@@ -153,6 +153,7 @@ export function Browse({ prefix }: { prefix: string }) {
       <div className="top-bar">
         <Breadcrumbs prefix={prefix} />
         <div className="top-bar-actions">
+          <a className="btn btn-quiet upload-nav-link" href="/upload">Automated uploads</a>
           <ThemeToggle />
           <LogoutButton />
         </div>

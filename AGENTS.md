@@ -12,7 +12,7 @@ A minimal, view-only web UI for a private Cloudflare R2 bucket (`discord-storage
 - **S3 client:** `aws4fetch` (NOT `@aws-sdk/client-s3` — the AWS SDK has known R2 breakage with default `x-amz-checksum-*` headers, and is ~10 MB vs ~6 KB). ListObjectsV2 XML parsed with `fast-xml-parser`; normalize the single-item-not-array quirk.
 - **Bucket access:** bucket is/becomes **private**. PDFs/images are served to the browser via 5-minute presigned R2 URLs (`<img>`/`<iframe>` are CORS-exempt → zero bucket CORS config, zero VPS egress for big files). Markdown, TXT, XML, and other text are proxied through `GET /api/raw/<key>` (2 MiB preview cap) because SPA `fetch()` to R2 would need bucket CORS.
 - **Auth (web):** stateless HMAC-signed session cookie (Hono signed cookies + `SESSION_SECRET`), 30-day expiry, `HttpOnly; Secure; SameSite=Strict`. PIN brute-force protection: constant-time compare, ~250 ms fixed delay per attempt, global exponential lockout after 5 failures.
-- **Auth (agents):** `Authorization: Bearer $API_KEY` on `/api/objects/*` only.
+- **Auth (agents):** `Authorization: Bearer $API_KEY` on `/api/uploads` and `/api/objects/*` only.
 - **Bucket search:** bucket-wide fuzzy filename/path search uses a lazy in-memory index. The first authenticated search performs a no-delimiter ListObjectsV2 scan (1,000 objects/page); successful agent uploads update the active index immediately. A single unref'd in-process timer reconciles after 24 hours (+ jitter), with bounded retry backoff. Rebuilds are atomic and preserve uploads that complete while a scan is in flight. This assumes one running app container; revisit persistent/shared indexing before multiple replicas or around 100,000 objects.
 - **No** react-router, CSS/component/icon libraries, dotenv, or session stores. Keep it that way unless the owner says otherwise.
 
@@ -26,35 +26,41 @@ A minimal, view-only web UI for a private Cloudflare R2 bucket (`discord-storage
 | `GET /api/search?q=&limit=` | cookie | Bucket-wide fuzzy search; query 1–200 chars, limit 1–100 (default 50) |
 | `GET /api/presign?key=&disposition=inline\|attachment` | cookie | 5-min presigned URL |
 | `GET /api/raw/<key…>` | cookie | Proxied text body, ≤2 MiB |
+| `POST /api/uploads` | bearer | Preferred path-free streaming create → `201 {agentUploadId, originalFilename, requestedKey, key, size, contentType, viewUrl}` |
 | `PUT /api/objects/<key…>` | bearer | Streaming create/overwrite → `201 {agentUploadId, requestedKey, key, size, contentType, viewUrl}` |
 | `POST /api/objects/_index/rebuild` | bearer | Starts an asynchronous search-index reconciliation → `202 {status}` |
+| `GET /api` | — | Public service manifest pointing to preferred upload and discovery resources |
 | `GET /llms.txt` · `GET /openapi.json` | — | Public agent instructions and OpenAPI 3.1 contract |
 | `GET /upload` | — | Public human-readable automated-upload guide |
 | `GET /healthz` | — | Healthcheck |
 
 ## Uploading as an agent
 
-Provision `FILES_BASE_URL=https://files.example.com` and `FILES_API_KEY=<secret>` in the agent environment. The key must never appear in a URL or published output. A suitable prompt is: “Upload the completed report here: `<url>`. Use the API credential available as `FILES_API_KEY`, follow `<url>/llms.txt`, and return the `viewUrl`.”
+Provision `FILES_BASE_URL=https://files.example.com` and `FILES_API_KEY=<secret>` in the agent environment. The key must never appear in a URL or published output. A suitable prompt is: “Upload the completed report here: `<url>`. Use the API credential available as `FILES_API_KEY`, follow `<url>/llms.txt`, do not invent a storage path, and return the `viewUrl`.”
 
 ```bash
-curl --globoff -sS -X PUT "$FILES_BASE_URL/api/objects/papers/final-report.pdf" \
+curl --globoff -sS -X POST "$FILES_BASE_URL/api/uploads" \
   -H "Authorization: Bearer $FILES_API_KEY" \
+  -H "X-Filename: final-report.pdf" \
   -H "Content-Type: application/pdf" \
   --data-binary @final-report.pdf
-# → {"agentUploadId":"A-K7M9Q2DX","requestedKey":"papers/final-report.pdf",
-#    "key":"papers/A-K7M9Q2DX_final-report.pdf","size":…,"contentType":"application/pdf",
-#    "viewUrl":"…/view/papers/A-K7M9Q2DX_final-report.pdf"}
+# → {"agentUploadId":"A-K7M9Q2DX","originalFilename":"final-report.pdf",
+#    "requestedKey":"agent-uploads/2026/07/final-report.pdf",
+#    "key":"agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf","size":…,
+#    "contentType":"application/pdf","viewUrl":"…/view/agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf"}
 ```
 
-Every ordinary upload gets a server-generated `A-XXXXXXXX` ID (eight Crockford Base32 characters, 40 random bits) inserted immediately before the filename. Creates send `If-None-Match: *`; a generated-key collision returns retryable `409` and never replaces content. Deliberate replacement is allowed only by sending `X-Allow-Overwrite: true` to the exact previously returned key, which must already have a valid agent prefix. The overwrite preserves `agentUploadId` and does not generate another prefix. The server first HEAD-verifies that exact actual key and requires its current ETag: nonexistent objects return `404` without a PUT, and an existing object without an ETag returns `409`. The replacement PUT sends `If-Match` with that ETag; a concurrent modification or deletion returns retryable `409`, preventing a stale overwrite.
+For ordinary uploads, **do not choose or invent a bucket path**. `X-Filename` is required and must be one basename, not a path. Plain ASCII may be sent directly; percent-encode Unicode or reserved characters as UTF-8. The server decodes once and rejects malformed encoding, empty/dot names, slashes, backslashes, and controls. It stores the object as `agent-uploads/<UTC YYYY>/<UTC MM>/A-XXXXXXXX_<filename>` and returns `originalFilename` plus the actual key and link.
 
-`Content-Length` is required and uploads are capped at 100 MiB. Requested create keys may be at most 1,013 UTF-8 bytes because the stored key gains the 11-byte prefix; exact overwrite keys may be at most R2's 1,024-byte limit. Keys must be relative, end in a filename, and contain no control characters or `..` path segments.
+Every upload gets a server-generated `A-XXXXXXXX` ID (eight Crockford Base32 characters, 40 random bits). Automatic creates send `If-None-Match: *`, reject overwrite headers, and return retryable `409` on the extremely rare generated-key collision. `Content-Length` is required, uploads are capped at 100 MiB, and the final stored key is capped at 1,024 UTF-8 bytes.
 
-Use `./scripts/upload.sh <local-file> <requested-key>` for creates or `./scripts/upload.sh --overwrite <local-file> <exact-agent-prefixed-key>` for deliberate replacement. It safely encodes path segments, auto-detects MIME, and prints only `viewUrl`.
+Use `./scripts/upload.sh <local-file>` for an automatic upload with its basename, or `./scripts/upload.sh <local-file> <display-filename>` to supply another basename. Advanced modes are `./scripts/upload.sh --key <requested-key> <local-file>` and `./scripts/upload.sh --overwrite <exact-agent-prefixed-key> <local-file>`. It safely encodes names/segments, auto-detects MIME, and prints only `viewUrl`.
+
+The existing `PUT /api/objects/<key>` remains the advanced placement API. Keyed creates insert the generated ID before the requested filename, allow requested keys up to 1,013 UTF-8 bytes, and require relative keys without controls or `..` segments. Replacement requires `X-Allow-Overwrite: true` and the exact previously returned prefixed key. The server HEAD-verifies its current ETag and sends `If-Match`; missing targets return `404`, while missing ETags or concurrent changes return retryable `409`.
 
 PDF, Markdown, TXT, and XML are first-class formats; other types remain accepted. PDF uses inline presigning, Markdown renders sanitized HTML, and TXT/XML render as escaped plain text. Proxied text preview is limited to 2 MiB; larger objects remain downloadable. Agents should return `viewUrl` and may mention `agentUploadId` for search. Humans must log in to open the private link.
 
-The deployed discovery contract is `/llms.txt` plus `/openapi.json`, with `/upload` as the public readable guide and a link from login. Do not add `AGENTS.txt`; this `AGENTS.md` is repository guidance, not the deployed discovery surface.
+The public `/api` manifest points to the preferred endpoint and discovery resources. `/llms.txt` leads with path-free POST instructions, `/openapi.json` is the full contract, and `/upload` is the public readable guide; the initial HTML, response `Link` headers, login, and authenticated headers expose discovery. Do not add `AGENTS.txt`; this `AGENTS.md` is repository guidance, not the deployed discovery surface.
 
 ## Development
 

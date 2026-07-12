@@ -546,6 +546,24 @@ input {
   margin: 0 0 34px;
 }
 
+.upload-advanced {
+  margin: 0 0 34px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--ink-muted);
+}
+
+.upload-advanced summary {
+  color: var(--ink);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.upload-advanced[open] summary {
+  margin-bottom: 14px;
+}
+
 .upload-page h2 {
   margin: 0 0 10px;
   font-size: 19px;
@@ -602,6 +620,15 @@ input {
 
 .upload-resources a {
   color: var(--accent);
+}
+
+@media (max-width: 660px) {
+  .upload-nav-link {
+    max-width: 92px;
+    height: auto;
+    white-space: normal;
+    text-align: center;
+  }
 }
 
 /* Viewer */

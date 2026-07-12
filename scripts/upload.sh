@@ -1,16 +1,39 @@
 #!/usr/bin/env bash
-# Usage: upload.sh [--overwrite] <local-file> <key>
+# Usage:
+#   upload.sh <local-file> [display-filename]
+#   upload.sh --key <requested-key> <local-file>
+#   upload.sh --overwrite <exact-agent-prefixed-key> <local-file>
 # Env: FILES_BASE_URL (default http://localhost:8787), FILES_API_KEY (required)
 set -euo pipefail
 
-OVERWRITE=false
-if [[ "${1:-}" == "--overwrite" ]]; then
-  OVERWRITE=true
-  shift
-fi
+usage() {
+  echo "usage: upload.sh <local-file> [display-filename] | --key <requested-key> <local-file> | --overwrite <exact-key> <local-file>" >&2
+  exit 2
+}
 
-FILE="${1:?usage: upload.sh [--overwrite] <local-file> <key>}"
-KEY="${2:?usage: upload.sh [--overwrite] <local-file> <key>}"
+MODE=automatic
+NAME=""
+case "${1:-}" in
+  --key)
+    [[ $# -eq 3 ]] || usage
+    MODE=keyed
+    NAME=$2
+    FILE=$3
+    ;;
+  --overwrite)
+    [[ $# -eq 3 ]] || usage
+    MODE=overwrite
+    NAME=$2
+    FILE=$3
+    ;;
+  --*) usage ;;
+  *)
+    [[ $# -ge 1 && $# -le 2 ]] || usage
+    FILE=$1
+    NAME=${2:-$(basename -- "$FILE")}
+    ;;
+esac
+
 BASE_URL="${FILES_BASE_URL:-http://localhost:8787}"
 BASE_URL="${BASE_URL%/}"
 API_KEY="${FILES_API_KEY:?FILES_API_KEY env var is required}"
@@ -21,24 +44,41 @@ if [[ ! -f "$FILE" ]]; then
 fi
 
 MIME="$(file --brief --mime-type "$FILE")"
-ENCODED_KEY="$(python3 -c 'import sys, urllib.parse; print("/".join(urllib.parse.quote(part, safe="") for part in sys.argv[1].split("/")))' "$KEY")"
+CURL_ARGS=(--globoff -sS --fail-with-body)
 
-CURL_ARGS=(
-  --globoff -sS --fail-with-body -X PUT
-  "$BASE_URL/api/objects/$ENCODED_KEY"
-  -H "Authorization: Bearer $API_KEY"
-  -H "Content-Type: $MIME"
-  --data-binary "@$FILE"
-)
-
-if [[ "$OVERWRITE" == true ]]; then
-  CURL_ARGS+=( -H "X-Allow-Overwrite: true" )
+if [[ "$MODE" == automatic ]]; then
+  # Header values cannot safely contain arbitrary Unicode. Percent-encode once;
+  # the upload endpoint decodes X-Filename once before validating it.
+  ENCODED_NAME="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="-._~"))' "$NAME")"
+  CURL_ARGS+=(
+    -X POST "$BASE_URL/api/uploads"
+    -H "Authorization: Bearer $API_KEY"
+    -H "X-Filename: $ENCODED_NAME"
+    -H "Content-Type: $MIME"
+    --data-binary "@$FILE"
+  )
+else
+  ENCODED_KEY="$(python3 -c 'import sys, urllib.parse; print("/".join(urllib.parse.quote(part, safe="") for part in sys.argv[1].split("/")))' "$NAME")"
+  CURL_ARGS+=(
+    -X PUT "$BASE_URL/api/objects/$ENCODED_KEY"
+    -H "Authorization: Bearer $API_KEY"
+    -H "Content-Type: $MIME"
+    --data-binary "@$FILE"
+  )
+  if [[ "$MODE" == overwrite ]]; then
+    CURL_ARGS+=(-H "X-Allow-Overwrite: true")
+  fi
 fi
 
-RESPONSE="$(curl "${CURL_ARGS[@]}")" || {
-  [[ -n "${RESPONSE:-}" ]] && echo "$RESPONSE" >&2
+RESPONSE=""
+if ! RESPONSE="$(curl "${CURL_ARGS[@]}")"; then
+  [[ -n "$RESPONSE" ]] && printf '%s\n' "$RESPONSE" >&2
   echo "error: upload failed" >&2
   exit 1
-}
+fi
 
-echo "$RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["viewUrl"])'
+if ! VIEW_URL="$(printf '%s' "$RESPONSE" | python3 -c 'import json,sys; value=json.load(sys.stdin).get("viewUrl"); value or (_ for _ in ()).throw(ValueError("response is missing viewUrl")); print(value)')"; then
+  echo "error: upload response did not contain a valid viewUrl" >&2
+  exit 1
+fi
+printf '%s\n' "$VIEW_URL"

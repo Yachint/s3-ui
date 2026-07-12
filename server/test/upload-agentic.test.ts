@@ -5,7 +5,7 @@ import { buildDiscoveryRoutes, openApiDocument } from "../src/discovery.js";
 import { R2Error, guessContentType } from "../src/r2.js";
 import type { R2Client, R2ObjectPage } from "../src/r2.js";
 import { SearchIndex } from "../src/searchIndex.js";
-import { buildUploadRoutes, generateAgentUploadId, prefixAgentKey } from "../src/upload.js";
+import { buildAutomaticUploadRoutes, buildUploadRoutes, generateAgentUploadId, prefixAgentKey } from "../src/upload.js";
 
 const config: Config = {
   r2AccountId: "account", r2AccessKeyId: "access", r2SecretAccessKey: "secret", r2Bucket: "bucket",
@@ -24,6 +24,76 @@ function setup(
   const r2 = { put, head } as unknown as R2Client;
   return { app: buildUploadRoutes(config, r2, index), index };
 }
+
+function setupAutomatic(put: (...args: any[]) => Promise<void> = async () => undefined) {
+  const index = new SearchIndex(source, inertTimers);
+  const r2 = { put } as unknown as R2Client;
+  return { app: buildAutomaticUploadRoutes(config, r2, index), index };
+}
+
+test("automatic uploads choose a UTC namespace and return the original filename", async () => {
+  const calls: any[][] = [];
+  const { app, index } = setupAutomatic(async (...args) => { calls.push(args); });
+  await index.search("warm");
+  const res = await app.request("http://local/", {
+    method: "POST",
+    headers: { ...auth, "x-filename": "final-report.pdf", "content-length": "3" },
+    body: new Uint8Array([1, 2, 3]),
+  });
+  assert.equal(res.status, 201);
+  const body = await res.json() as any;
+  const now = new Date();
+  const month = String(now.getUTCMonth() + 1).padStart(2, "0");
+  assert.equal(body.originalFilename, "final-report.pdf");
+  assert.equal(body.requestedKey, `agent-uploads/${now.getUTCFullYear()}/${month}/final-report.pdf`);
+  assert.equal(body.key, `agent-uploads/${now.getUTCFullYear()}/${month}/${body.agentUploadId}_final-report.pdf`);
+  assert.equal(body.contentType, "application/pdf");
+  assert.equal(body.viewUrl, `${config.publicBaseUrl}/view/${body.key}`);
+  assert.deepEqual(calls[0][4], { ifNoneMatch: true });
+  assert.equal((await index.search("final-report")).results[0]?.key, body.key);
+  index.dispose();
+});
+
+test("automatic filename decoding accepts encoded UTF-8 once and rejects paths or malformed values", async () => {
+  const { app, index } = setupAutomatic();
+  const upload = (filename: string) => app.request("http://local/", {
+    method: "POST", headers: { ...auth, "x-filename": filename, "content-length": "0" }, body: "",
+  });
+  const ok = await upload(encodeURIComponent("résumé #1.xml"));
+  assert.equal(ok.status, 201);
+  assert.equal((await ok.json() as any).originalFilename, "résumé #1.xml");
+  for (const filename of ["", ".", "..", "folder%2Ffile.pdf", "folder%5Cfile.pdf", "%E0%A4%A"]) {
+    assert.equal((await upload(filename)).status, 400, filename);
+  }
+  assert.equal((await upload("résumé.xml")).status, 400);
+  // Decoding occurs exactly once: an encoded percent remains literal.
+  const once = await upload("100%2525.txt");
+  assert.equal((await once.json() as any).originalFilename, "100%25.txt");
+  index.dispose();
+});
+
+test("automatic uploads enforce auth, length, key size, overwrite, and collision rules", async () => {
+  const collision = setupAutomatic(async () => { throw new R2Error(412, "secret"); });
+  await collision.index.search("warm");
+  const base = { ...auth, "x-filename": "report.md", "content-length": "0" };
+  assert.equal((await collision.app.request("http://local/", { method: "POST", headers: base, body: "" })).status, 409);
+  assert.equal((await collision.index.search("report")).results.length, 0);
+  collision.index.dispose();
+
+  const { app, index } = setupAutomatic();
+  assert.equal((await app.request("http://local/", { method: "POST", headers: { "x-filename": "a.txt", "content-length": "0" }, body: "" })).status, 401);
+  assert.equal((await app.request("http://local/", { method: "POST", headers: auth })).status, 400);
+  assert.equal((await app.request("http://local/", { method: "POST", headers: { ...auth, "x-filename": "a.txt" } })).status, 411);
+  assert.equal((await app.request("http://local/", { method: "POST", headers: { ...base, "x-allow-overwrite": "true" }, body: "" })).status, 400);
+  for (const length of ["-1", "1.5", "NaN"]) assert.equal((await app.request("http://local/", { method: "POST", headers: { ...auth, "x-filename": "a.txt", "content-length": length }, body: "" })).status, 400);
+  assert.equal((await app.request("http://local/", { method: "POST", headers: { ...auth, "x-filename": "a.txt", "content-length": String(100 * 1024 * 1024 + 1) }, body: "" })).status, 413);
+  const now = new Date();
+  const directory = `agent-uploads/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, "0")}/`;
+  const maxFilenameBytes = 1024 - Buffer.byteLength(directory) - 11;
+  assert.equal((await app.request("http://local/", { method: "POST", headers: { ...auth, "x-filename": "a".repeat(maxFilenameBytes), "content-length": "0" }, body: "" })).status, 201);
+  assert.equal((await app.request("http://local/", { method: "POST", headers: { ...auth, "x-filename": "a".repeat(maxFilenameBytes + 1), "content-length": "0" }, body: "" })).status, 400);
+  index.dispose();
+});
 
 test("agent IDs encode exactly 40 bits as unambiguous Crockford Base32", () => {
   assert.equal(generateAgentUploadId(new Uint8Array([0, 0, 0, 0, 0])), "A-00000000");
@@ -204,15 +274,23 @@ test("public discovery is correctly typed, complete, and contains no credential"
   const llms = await app.request("http://local/llms.txt");
   assert.equal(llms.status, 200); assert.match(llms.headers.get("content-type") ?? "", /^text\/plain/);
   const text = await llms.text();
-  for (const fragment of ["FILES_API_KEY", "/api/objects/", "Content-Length", "100 MiB", "X-Allow-Overwrite", "viewUrl", "/openapi.json", "/upload", "PDF", "Markdown", "TXT", "XML"]) assert.ok(text.includes(fragment), fragment);
+  for (const fragment of ["FILES_API_KEY", "POST", "/api/uploads", "Do not choose or invent", "/api/objects/", "Content-Length", "100 MiB", "X-Allow-Overwrite", "viewUrl", "/openapi.json", "/upload", "PDF", "Markdown", "TXT", "XML"]) assert.ok(text.includes(fragment), fragment);
   assert.ok(!text.includes(config.apiKey));
 
   const response = await app.request("http://local/openapi.json");
   assert.equal(response.status, 200); assert.match(response.headers.get("content-type") ?? "", /^application\/json/);
   const spec = await response.json() as any;
   assert.equal(spec.openapi, "3.1.0"); assert.equal(spec.servers[0].url, config.publicBaseUrl);
+  assert.ok(spec.paths["/api/uploads"].post);
   assert.ok(spec.paths["/api/objects/{key}"].put); assert.ok(spec.paths["/api/objects/{key}"].get);
   assert.ok(spec.paths["/api/objects/_index/rebuild"].post);
   assert.ok(!JSON.stringify(spec).includes(config.apiKey));
   assert.deepEqual(openApiDocument(config), spec);
+
+  const manifest = await app.request("http://local/api");
+  assert.equal(manifest.status, 200);
+  assert.deepEqual(await manifest.json(), {
+    name: "Agentic Upload Service", preferredUploadEndpoint: "/api/uploads",
+    instructions: "/llms.txt", openapi: "/openapi.json", humanGuide: "/upload", authentication: "bearer",
+  });
 });

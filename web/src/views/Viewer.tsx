@@ -103,6 +103,7 @@ export function Viewer({ objectKey }: { objectKey: string }) {
           <ViewerBreadcrumbs parentPrefix={parentPrefix} filename={filename} />
         </div>
         <div className="top-bar-actions">
+          <a className="btn btn-quiet upload-nav-link" href="/upload">Automated uploads</a>
           <ThemeToggle />
           {status.kind === "pdf" && (
             <button type="button" className="btn" onClick={handleOpenInNewTab}>

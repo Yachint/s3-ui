@@ -53,6 +53,27 @@ function bearerAuth(config: Config): MiddlewareHandler {
   };
 }
 
+function decodeFilenameHeader(value: string): string | null {
+  // HTTP header values are most interoperable as ASCII. Callers encode any
+  // Unicode filename bytes with encodeURIComponent and we decode exactly once.
+  if (!/^[\x20-\x7e]+$/.test(value)) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function isValidFilename(filename: string): boolean {
+  if (!filename || filename === "." || filename === "..") return false;
+  if (filename.includes("/") || filename.includes("\\")) return false;
+  for (let i = 0; i < filename.length; i++) {
+    const code = filename.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
 function decodeKeyFromWildcard(wildcard: string): string {
   return wildcard
     .split("/")
@@ -117,6 +138,42 @@ function handleR2Error(
   return c.json({ error: "internal error" }, 500);
 }
 
+function validatedContentLength(c: Context): number | Response {
+  const header = c.req.header("content-length");
+  if (!header) return c.json({ error: "content-length header is required" }, 411);
+  const length = Number(header);
+  if (!Number.isSafeInteger(length) || length < 0) {
+    return c.json({ error: "invalid content-length" }, 400);
+  }
+  if (length > MAX_UPLOAD_BYTES) return c.json({ error: "too large" }, 413);
+  return length;
+}
+
+function uploadContentType(c: Context, key: string): string {
+  const header = c.req.header("content-type");
+  return header && header.trim() !== "" ? header : guessContentType(key);
+}
+
+async function putAndIndex(
+  c: Context,
+  r2: R2Client,
+  searchIndex: SearchIndex,
+  key: string,
+  contentType: string,
+  contentLength: number,
+  options: { ifNoneMatch: true } | { ifMatch: string },
+  mode: "create" | "overwrite",
+  lastModified = new Date(),
+): Promise<Response | null> {
+  try {
+    await r2.put(key, c.req.raw.body, contentType, contentLength, options);
+  } catch (err) {
+    return handleR2Error(c, err, mode, key);
+  }
+  searchIndex.upsert({ key, size: contentLength, lastModified: lastModified.toISOString() });
+  return null;
+}
+
 export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: SearchIndex): Hono {
   const app = new Hono();
 
@@ -157,23 +214,10 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
       return c.json({ error: "invalid key" }, 400);
     }
 
-    const contentLengthHeader = c.req.header("content-length");
-    if (!contentLengthHeader) {
-      return c.json({ error: "content-length header is required" }, 411);
-    }
-    const contentLength = Number(contentLengthHeader);
-    if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
-      return c.json({ error: "invalid content-length" }, 400);
-    }
-    if (contentLength > MAX_UPLOAD_BYTES) {
-      return c.json({ error: "too large" }, 413);
-    }
-
-    const contentTypeHeader = c.req.header("content-type");
-    const contentType =
-      contentTypeHeader && contentTypeHeader.trim() !== ""
-        ? contentTypeHeader
-        : guessContentType(key);
+    const lengthResult = validatedContentLength(c);
+    if (typeof lengthResult !== "number") return lengthResult;
+    const contentLength = lengthResult;
+    const contentType = uploadContentType(c, key);
 
     let overwriteEtag: string | undefined;
     if (overwrite) {
@@ -191,23 +235,12 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
       }
     }
 
-    try {
-      await r2.put(
-        key,
-        c.req.raw.body,
-        contentType,
-        contentLength,
-        overwrite ? { ifMatch: overwriteEtag } : { ifNoneMatch: true }
-      );
-    } catch (err) {
-      return handleR2Error(c, err, overwrite ? "overwrite" : "create", key);
-    }
-
-    searchIndex.upsert({
-      key,
-      size: contentLength,
-      lastModified: new Date().toISOString(),
-    });
+    const failure = await putAndIndex(
+      c, r2, searchIndex, key, contentType, contentLength,
+      overwrite ? { ifMatch: overwriteEtag! } : { ifNoneMatch: true },
+      overwrite ? "overwrite" : "create",
+    );
+    if (failure) return failure;
 
     const viewUrl = `${config.publicBaseUrl}/view/${encodeKeyPath(key)}`;
     return c.json({
@@ -234,5 +267,47 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
     }
   });
 
+  return app;
+}
+
+export function buildAutomaticUploadRoutes(config: Config, r2: R2Client, searchIndex: SearchIndex): Hono {
+  const app = new Hono();
+  app.use("*", bearerAuth(config));
+
+  app.post("/", async (c) => {
+    if (c.req.header("x-allow-overwrite") !== undefined) {
+      return c.json({ error: "automatic uploads do not support overwrite" }, 400);
+    }
+
+    const encodedFilename = c.req.header("x-filename");
+    if (!encodedFilename) return c.json({ error: "x-filename header is required" }, 400);
+    const originalFilename = decodeFilenameHeader(encodedFilename);
+    if (originalFilename === null) return c.json({ error: "x-filename is not valid percent-encoded UTF-8" }, 400);
+    if (!isValidFilename(originalFilename)) return c.json({ error: "invalid filename" }, 400);
+
+    const lengthResult = validatedContentLength(c);
+    if (typeof lengthResult !== "number") return lengthResult;
+    const contentLength = lengthResult;
+
+    const now = new Date();
+    const directory = `agent-uploads/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, "0")}/`;
+    const requestedKey = `${directory}${originalFilename}`;
+    const agentUploadId = generateAgentUploadId();
+    const key = prefixAgentKey(requestedKey, agentUploadId);
+    if (!isValidObjectKey(key)) return c.json({ error: "invalid filename" }, 400);
+
+    const contentType = uploadContentType(c, key);
+    const failure = await putAndIndex(c, r2, searchIndex, key, contentType, contentLength, { ifNoneMatch: true }, "create", now);
+    if (failure) return failure;
+    return c.json({
+      agentUploadId,
+      originalFilename,
+      requestedKey,
+      key,
+      size: contentLength,
+      contentType,
+      viewUrl: `${config.publicBaseUrl}/view/${encodeKeyPath(key)}`,
+    }, 201);
+  });
   return app;
 }

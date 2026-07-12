@@ -8,9 +8,8 @@ services:
       PORT: "8080"
     labels:
       - "traefik.enable=true"
-      # CHANGE ME: set your real domain below, and make sure the entrypoint
-      # ("websecure") and certresolver ("letsencrypt") names match your
-      # traefik setup (traefik.yml / static config).
+      # Entrypoint ("websecure") and certresolver ("letsencrypt") names match
+      # the VPS traefik static config (traefik.yml).
       - "traefik.http.routers.s3-ui.rule=Host(`as3.yachint.in`)"
       - "traefik.http.routers.s3-ui.entrypoints=websecure"
       - "traefik.http.routers.s3-ui.tls.certresolver=letsencrypt"

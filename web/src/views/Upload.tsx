@@ -49,17 +49,17 @@ export function Upload() {
         <ThemeToggle />
       </header>
 
-      <h1>Automated upload instructions</h1>
+      <h1>Upload with an AI agent</h1>
       <p className="upload-lede">
-        Agents can upload reports through the bearer-authenticated API and return a private view link to the user.
+        Give the agent a file and this site's URL. The server chooses the storage path and returns a private link—there is no folder to guess.
       </p>
 
       <section>
-        <h2>Create an upload</h2>
+        <h2>One-step upload</h2>
         <p>
           Provide the API key through the agent's secret environment as <code>FILES_API_KEY</code>. Never put it in a URL or published output.
         </p>
-        <CodeExample label="PDF example" code={examples.create} />
+        <CodeExample label="Recommended upload" code={examples.automatic} />
         <p>
           Curl supplies the required <code>Content-Length</code>. Files may be up to 100 MiB. PDF, Markdown, TXT, and XML have first-class preview support; other file types are accepted too.
         </p>
@@ -68,27 +68,25 @@ export function Upload() {
       <section>
         <h2>Use the returned link</h2>
         <p>
-          The server adds a short agent ID to the filename, for example <code>reports/A-K7M9Q2DX_final-report.pdf</code>. A successful response includes <code>agentUploadId</code>, <code>requestedKey</code>, <code>key</code>, <code>size</code>, <code>contentType</code>, and <code>viewUrl</code>.
+          The server stores the file automatically, for example <code>agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf</code>. A successful response includes the searchable <code>agentUploadId</code>, actual <code>key</code>, and private <code>viewUrl</code>.
         </p>
         <p>
           Return <code>viewUrl</code> to the user. You may also mention <code>agentUploadId</code> so the upload is easy to search for. Humans must sign in before opening the private view link.
         </p>
       </section>
 
-      <section>
-        <h2>Collision-safe by default</h2>
+      <details className="upload-advanced">
+        <summary>Advanced: custom paths and replacement</summary>
         <p>
-          New uploads never replace existing objects. A rare generated-ID collision returns HTTP 409 and is safe to retry. Only replace a prior agent upload deliberately, using its exact returned <code>key</code> and the overwrite header:
+          Use keyed PUT only when you explicitly need a custom folder. The server still adds the agent ID and never replaces an existing object.
         </p>
+        <CodeExample label="Create at a custom path" code={examples.keyed} />
+        <p>Replace a prior agent upload only with its exact returned <code>key</code> and the overwrite header:</p>
         <CodeExample label="Deliberate overwrite" code={examples.overwrite} />
-      </section>
-
-      <section>
-        <h2>Key rules</h2>
         <p>
           Use a relative slash-delimited key ending in a filename. Do not use control characters or <code>..</code> path segments. Encode each path segment. Requested keys may be at most 1013 UTF-8 bytes; exact overwrite keys may be at most 1024 bytes.
         </p>
-      </section>
+      </details>
 
       <nav className="upload-resources" aria-label="Upload API resources">
         <a href={UPLOAD_RESOURCES[0]}>Agent instructions (llms.txt)</a>

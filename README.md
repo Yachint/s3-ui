@@ -57,45 +57,55 @@ FILES_BASE_URL=https://files.example.com
 FILES_API_KEY=<secret>
 ```
 
-The deployed service publishes unauthenticated discovery resources at `/llms.txt`, `/openapi.json`, and `/upload`. The API key must never be placed in a URL or published output.
+The deployed service publishes unauthenticated discovery resources at `/api` (a small service manifest), `/llms.txt` (agent-first instructions), `/openapi.json` (OpenAPI 3.1), and `/upload` (the readable guide). The initial HTML and HTML responses also advertise the discovery documents. The API key must never be placed in a URL or published output.
 
-Create an object with `PUT /api/objects/<requested-key>`. The server generates a 40-bit Crockford Base32 ID and inserts it before the filename:
+For an ordinary upload, **do not choose or invent a bucket path**. Send the file to `POST /api/uploads` with its basename in `X-Filename`; the server organizes it under a UTC monthly namespace and generates a 40-bit Crockford Base32 ID:
 
 ```text
-requested: papers/final-report.pdf
-stored:    papers/A-K7M9Q2DX_final-report.pdf
+filename: final-report.pdf
+stored:   agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf
 ```
 
-`Content-Length` is required (curl supplies it for `--data-binary`), and uploads may be at most 100 MiB. Requested keys must be relative, end in a filename, and contain no control characters or `..` path segments. R2's stored-key limit is 1,024 UTF-8 bytes, so create requests are limited to 1,013 bytes after reserving the generated 11-byte `A-XXXXXXXX_` prefix.
+`X-Filename` is required and must be one basename, not a path. Plain ASCII may be sent directly; percent-encode Unicode or reserved characters as UTF-8. The server decodes the value once and rejects malformed encoding, empty/dot names, slashes, backslashes, and control characters rather than silently rewriting them. `Content-Length` is required (curl supplies it for `--data-binary`), uploads may be at most 100 MiB, and the final stored key may be at most 1,024 UTF-8 bytes.
 
 ```bash
-curl --globoff -sS -X PUT "$FILES_BASE_URL/api/objects/papers/final-report.pdf" \
+curl --globoff -sS -X POST "$FILES_BASE_URL/api/uploads" \
   -H "Authorization: Bearer $FILES_API_KEY" \
+  -H "X-Filename: final-report.pdf" \
   -H "Content-Type: application/pdf" \
   --data-binary @final-report.pdf
-# → {"agentUploadId":"A-K7M9Q2DX","requestedKey":"papers/final-report.pdf",
-#    "key":"papers/A-K7M9Q2DX_final-report.pdf","size":…,"contentType":"application/pdf",
-#    "viewUrl":"…/view/papers/A-K7M9Q2DX_final-report.pdf"}
+# → {"agentUploadId":"A-K7M9Q2DX","originalFilename":"final-report.pdf",
+#    "requestedKey":"agent-uploads/2026/07/final-report.pdf",
+#    "key":"agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf","size":…,
+#    "contentType":"application/pdf","viewUrl":"…/view/agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf"}
 ```
 
-New uploads use an atomic create-only R2 request and never overwrite an existing object. A rare generated-ID collision returns retryable HTTP 409. Deliberate replacement requires the exact previously returned agent-prefixed `key` plus `X-Allow-Overwrite: true`; overwrite keys may use the full 1,024 UTF-8 bytes. Before replacement, the server HEAD-checks that exact object and reads its current ETag. A nonexistent key returns 404 without uploading, and an object without an ETag is refused with 409. The replacement PUT uses `If-Match` with the observed ETag, so a concurrent change or deletion returns a retryable 409 rather than overwriting newer state.
+Automatic uploads use an atomic create-only R2 request, reject overwrite headers, and never replace existing content. A rare generated-ID collision returns retryable HTTP 409. Return `viewUrl` to the user and optionally mention `agentUploadId` for search.
 
-The helper safely encodes each key segment, auto-detects MIME, and prints only `viewUrl`:
+The helper auto-detects MIME, safely encodes names and keys, and prints only `viewUrl`. Its four modes are:
 
 ```bash
+# Automatic upload using the local basename:
 FILES_BASE_URL=https://files.example.com FILES_API_KEY=… \
-  ./scripts/upload.sh final-report.pdf papers/final-report.pdf
+  ./scripts/upload.sh final-report.pdf
 
-# Deliberately replace an earlier agent upload:
-./scripts/upload.sh --overwrite final-report.pdf \
-  papers/A-K7M9Q2DX_final-report.pdf
+# Automatic upload with a different display filename:
+./scripts/upload.sh final-report.pdf quarterly-report.pdf
+
+# Advanced create at a requested path:
+./scripts/upload.sh --key papers/quarterly-report.pdf final-report.pdf
+
+# Advanced replacement using the exact previously returned key:
+./scripts/upload.sh --overwrite papers/A-K7M9Q2DX_quarterly-report.pdf final-report.pdf
 ```
+
+Advanced callers may choose a relative path with `PUT /api/objects/<requested-key>`. Keyed creates retain the existing rules: the server inserts `A-XXXXXXXX_` before the requested filename, the requested key is limited to 1,013 UTF-8 bytes, and it may contain no control characters or `..` segments. Deliberate replacement requires the exact previously returned agent-prefixed `key` plus `X-Allow-Overwrite: true`; overwrite keys may use all 1,024 bytes. The server HEAD-checks the object and conditionally replaces its current ETag, returning 404 for a missing target and retryable 409 when safe replacement cannot be guaranteed.
 
 PDF, Markdown, TXT, and XML are first-class report formats; other types are also accepted. PDF is previewed inline, Markdown is rendered and sanitized, and TXT/XML use escaped plain-text previews. Text previews are capped at 2 MiB; larger files remain downloadable. Share the returned `viewUrl`—the human opens it after PIN login—and optionally mention `agentUploadId` for search.
 
 A preferred agent prompt is:
 
-> Upload the completed report here: `<url>`. Use the API credential available as `FILES_API_KEY`, follow `<url>/llms.txt`, and return the `viewUrl`.
+> Upload the completed report here: `<url>`. Use the API credential available as `FILES_API_KEY`, follow `<url>/llms.txt`, do not invent a storage path, and return the `viewUrl`.
 
 `AGENTS.md` remains the repository guidance for coding agents. There is intentionally no `AGENTS.txt`; deployed API discovery uses `/llms.txt` and `/openapi.json`.
 
@@ -104,7 +114,7 @@ A preferred agent prompt is:
 - **Private bucket:** the app never exposes the bucket publicly. PDFs/images are handed to the browser via 5-minute presigned R2 URLs; Markdown, TXT, XML, and other text formats are proxied through the server (2 MiB preview cap).
 - **PIN lockout:** login uses constant-time comparison, a fixed ~250 ms delay per attempt, and a global exponential lockout after 5 failures (429 + `retryAfterSeconds`).
 - **Sessions:** stateless HMAC-signed cookie (`HttpOnly; Secure; SameSite=Strict`), 30-day expiry — no session store.
-- **Upload API:** `Authorization: Bearer $API_KEY` on `/api/objects/*` only; the browser session cannot upload, the API key cannot browse.
+- **Upload API:** `Authorization: Bearer $API_KEY` on `/api/uploads` and `/api/objects/*`; the browser session cannot upload, and the API key cannot browse private files.
 - **TLS:** terminated by traefik; the container publishes no host ports and is reached only by traefik over its docker bridge network.
 
 ## Final step: make the bucket private

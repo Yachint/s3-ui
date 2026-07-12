@@ -4,6 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
+    <link rel="service-desc" type="text/plain" href="/llms.txt" />
+    <link rel="service-desc" type="application/vnd.oai.openapi+json" href="/openapi.json" />
     <title>s3-ui</title>
     <script>
       (function () {
@@ -23,6 +25,7 @@
     </script>
   </head>
   <body>
+    <noscript><p><a href="/upload">Automated upload instructions</a></p></noscript>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -7,7 +7,7 @@ import { loadConfig } from "./config.js";
 import { R2Client } from "./r2.js";
 import { buildAuthRoutes } from "./auth.js";
 import { buildApiRoutes } from "./api.js";
-import { buildUploadRoutes } from "./upload.js";
+import { buildAutomaticUploadRoutes, buildUploadRoutes } from "./upload.js";
 import { SearchIndex } from "./searchIndex.js";
 import { buildDiscoveryRoutes } from "./discovery.js";
 
@@ -42,6 +42,7 @@ app.route("/", buildDiscoveryRoutes(config));
 // more specific "/api/auth" and "/api/objects" mounts must be registered
 // before the broader "/api" mount.
 app.route("/api/auth", buildAuthRoutes(config));
+app.route("/api/uploads", buildAutomaticUploadRoutes(config, r2, searchIndex));
 app.route("/api/objects", buildUploadRoutes(config, r2, searchIndex));
 app.route("/api", buildApiRoutes(config, r2, searchIndex));
 
@@ -77,6 +78,9 @@ if (existsSync(staticRoot)) {
           ? "public, max-age=31536000, immutable"
           : "no-cache"
       );
+      if (!c.req.path.startsWith("/assets/")) {
+        c.header("Link", '</llms.txt>; rel="service-desc"; type="text/plain", </openapi.json>; rel="service-desc"; type="application/vnd.oai.openapi+json"');
+      }
     }
     await next();
   });
