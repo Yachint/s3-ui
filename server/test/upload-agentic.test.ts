@@ -6,30 +6,112 @@ import { R2Error, guessContentType } from "../src/r2.js";
 import type { R2Client, R2ObjectPage } from "../src/r2.js";
 import { SearchIndex } from "../src/searchIndex.js";
 import { buildAutomaticUploadRoutes, buildUploadRoutes, generateAgentUploadId, prefixAgentKey } from "../src/upload.js";
+import type { HistoryRecord, HistoryRepository } from "../src/history.js";
 
 const config: Config = {
   r2AccountId: "account", r2AccessKeyId: "access", r2SecretAccessKey: "secret", r2Bucket: "bucket",
   authUsername: "user", authPin: "1234", sessionSecret: "a-session-secret-that-is-at-least-32-characters",
-  apiKey: "agent-secret", publicBaseUrl: "https://files.example.test", port: 8787, nodeEnv: "test",
+  apiKey: "agent-secret", publicBaseUrl: "https://files.example.test", historyDbPath: ":memory:", port: 8787, nodeEnv: "test",
 };
 const auth = { authorization: `Bearer ${config.apiKey}` };
 const inertTimers = { setTimer: () => ({}), clearTimer: () => {}, jitterMs: 0 } as const;
 const source = { async listObjects(): Promise<R2ObjectPage> { return { files: [], cursor: null }; } };
 
+function historyRecorder(record: (event: HistoryRecord) => void = () => undefined): HistoryRepository {
+  return { record, list: () => ({ events: [], cursor: null }) };
+}
+
 function setup(
   put: (...args: any[]) => Promise<void> = async () => undefined,
   head: () => Promise<any> = async () => ({ exists: true, size: 1, contentType: "application/octet-stream", etag: '"etag-1"' }),
+  history: HistoryRepository = historyRecorder(),
 ) {
   const index = new SearchIndex(source, inertTimers);
   const r2 = { put, head } as unknown as R2Client;
-  return { app: buildUploadRoutes(config, r2, index), index };
+  return { app: buildUploadRoutes(config, r2, index, history), index };
 }
 
-function setupAutomatic(put: (...args: any[]) => Promise<void> = async () => undefined) {
+function setupAutomatic(
+  put: (...args: any[]) => Promise<void> = async () => undefined,
+  history: HistoryRepository = historyRecorder(),
+) {
   const index = new SearchIndex(source, inertTimers);
   const r2 = { put } as unknown as R2Client;
-  return { app: buildAutomaticUploadRoutes(config, r2, index), index };
+  return { app: buildAutomaticUploadRoutes(config, r2, index, history), index };
 }
+
+test("successful automatic uploads record history after R2 succeeds", async () => {
+  const events: HistoryRecord[] = [];
+  const { app, index } = setupAutomatic(async () => undefined, historyRecorder((event) => events.push(event)));
+  const response = await app.request("http://local/", {
+    method: "POST",
+    headers: { ...auth, "x-filename": "report.pdf", "content-length": "3", "content-type": "application/pdf" },
+    body: "pdf",
+  });
+  assert.equal(response.status, 201);
+  const body = await response.json() as any;
+  assert.equal(body.historyRecorded, true);
+  assert.equal(body.historyWarning, undefined);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0], {
+    action: "UPLOAD",
+    agentUploadId: body.agentUploadId,
+    filename: "report.pdf",
+    requestedKey: body.requestedKey,
+    key: body.key,
+    size: 3,
+    contentType: "application/pdf",
+    occurredAt: events[0].occurredAt,
+  });
+  assert.ok(!Number.isNaN(Date.parse(events[0].occurredAt)));
+  index.dispose();
+});
+
+test("advanced creates and overwrites record distinct actions and original basenames", async () => {
+  const events: HistoryRecord[] = [];
+  const history = historyRecorder((event) => events.push(event));
+  const { app, index } = setup(async () => undefined, undefined, history);
+  const headers = { ...auth, "content-length": "1" };
+  const create = await app.request("http://local/reports/report.txt", { method: "PUT", headers, body: "x" });
+  assert.equal(create.status, 201);
+  const overwrite = await app.request("http://local/reports/A-K7M9Q2DX_report.txt", {
+    method: "PUT", headers: { ...headers, "x-allow-overwrite": "true" }, body: "x",
+  });
+  assert.equal(overwrite.status, 201);
+  assert.deepEqual(events.map(({ action, filename, requestedKey, agentUploadId }) => ({ action, filename, requestedKey, agentUploadId })), [
+    { action: "UPLOAD", filename: "report.txt", requestedKey: "reports/report.txt", agentUploadId: (await create.json() as any).agentUploadId },
+    { action: "OVERWRITE", filename: "report.txt", requestedKey: "reports/A-K7M9Q2DX_report.txt", agentUploadId: "A-K7M9Q2DX" },
+  ]);
+  index.dispose();
+});
+
+test("history failures do not turn stored uploads into retryable failures", async () => {
+  const broken = historyRecorder(() => { throw new Error("database credentials and path"); });
+  const { app, index } = setupAutomatic(async () => undefined, broken);
+  const response = await app.request("http://local/", {
+    method: "POST", headers: { ...auth, "x-filename": "report.pdf", "content-length": "1" }, body: "x",
+  });
+  assert.equal(response.status, 201);
+  const body = await response.json() as any;
+  assert.equal(body.historyRecorded, false);
+  assert.equal(body.historyWarning, "Upload stored, but History could not be recorded.");
+  assert.ok(!JSON.stringify(body).includes("credentials"));
+  index.dispose();
+});
+
+test("failed R2 uploads never record history", async () => {
+  let recorded = 0;
+  const { app, index } = setupAutomatic(
+    async () => { throw new Error("R2 unavailable"); },
+    historyRecorder(() => { recorded++; }),
+  );
+  const response = await app.request("http://local/", {
+    method: "POST", headers: { ...auth, "x-filename": "report.pdf", "content-length": "1" }, body: "x",
+  });
+  assert.equal(response.status, 500);
+  assert.equal(recorded, 0);
+  index.dispose();
+});
 
 test("automatic uploads choose a UTC namespace and return the original filename", async () => {
   const calls: any[][] = [];
@@ -309,7 +391,7 @@ test("public discovery is correctly typed, complete, and contains no credential"
   const llms = await app.request("http://local/llms.txt");
   assert.equal(llms.status, 200); assert.match(llms.headers.get("content-type") ?? "", /^text\/plain/);
   const text = await llms.text();
-  for (const fragment of ["FILES_API_KEY", "secret or environment mechanism", "POST", "/api/uploads", "Do not choose or invent", "/api/objects/", "Content-Length", "100 MiB", "X-Allow-Overwrite", "viewUrl", "/openapi.json", "/upload", "PDF", "Markdown", "TXT", "XML", "percent-encode", "exactly once", "r%C3%A9sum%C3%A9.pdf", "retryable: true", "exponential backoff", "3 retries", "sequentially"] ) assert.ok(text.includes(fragment), fragment);
+  for (const fragment of ["FILES_API_KEY", "secret or environment mechanism", "POST", "/api/uploads", "Do not choose or invent", "/api/objects/", "Content-Length", "100 MiB", "X-Allow-Overwrite", "viewUrl", "historyRecorded", "historyWarning", "do not retry that upload", "/openapi.json", "/upload", "PDF", "Markdown", "TXT", "XML", "percent-encode", "exactly once", "r%C3%A9sum%C3%A9.pdf", "retryable: true", "exponential backoff", "3 retries", "sequentially"] ) assert.ok(text.includes(fragment), fragment);
   assert.ok(!text.includes("scripts/upload.sh"));
   assert.ok(!text.includes(config.apiKey));
 
@@ -318,6 +400,8 @@ test("public discovery is correctly typed, complete, and contains no credential"
   const spec = await response.json() as any;
   assert.equal(spec.openapi, "3.1.0"); assert.equal(spec.servers[0].url, config.publicBaseUrl);
   assert.ok(spec.paths["/api/uploads"].post);
+  assert.ok(spec.paths["/api/history"].get);
+  assert.equal(spec.info.version, "1.1.0");
   assert.match(spec.paths["/api/uploads"].post.description, /secret or environment mechanism/);
   assert.match(spec.paths["/api/uploads"].post.description, /at most 3 retries/);
   const filenameParameter = spec.paths["/api/uploads"].post.parameters.find((parameter: any) => parameter.name === "X-Filename");
@@ -326,6 +410,11 @@ test("public discovery is correctly typed, complete, and contains no credential"
   assert.ok(!JSON.stringify(spec).includes("scripts/upload.sh"));
   assert.equal(spec.components.schemas.ValidationError.required.join(","), "error,code,hint");
   assert.deepEqual(spec.components.schemas.ValidationError.properties.code.enum, ["FILENAME_REQUIRED", "FILENAME_ENCODING_INVALID", "INVALID_FILENAME", "FILENAME_TOO_LONG"]);
+  assert.ok(spec.components.schemas.UploadResult.required.includes("historyRecorded"));
+  assert.equal(spec.components.schemas.UploadResult.properties.historyRecorded.type, "boolean");
+  assert.equal(spec.components.schemas.UploadResult.properties.historyWarning.type, "string");
+  assert.deepEqual(spec.components.schemas.HistoryEvent.properties.action.enum, ["UPLOAD", "OVERWRITE"]);
+  assert.equal(spec.components.securitySchemes.sessionCookie.name, "session");
   assert.ok(spec.paths["/api/objects/{key}"].put); assert.ok(spec.paths["/api/objects/{key}"].get);
   assert.ok(spec.paths["/api/objects/_index/rebuild"].post);
   assert.ok(!JSON.stringify(spec).includes(config.apiKey));

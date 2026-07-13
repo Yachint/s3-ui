@@ -4,6 +4,7 @@ import { Breadcrumbs } from "../components/Breadcrumbs";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { LogoutButton } from "../components/LogoutButton";
 import { FileRow } from "../components/FileRow";
+import { AppTabs } from "../components/AppTabs";
 
 function folderName(fullPrefix: string): string {
   const trimmed = fullPrefix.replace(/\/$/, "");
@@ -158,6 +159,8 @@ export function Browse({ prefix }: { prefix: string }) {
           <LogoutButton />
         </div>
       </div>
+
+      <AppTabs active="browse" />
 
       <div className="browse-search" role="search">
         <label className="sr-only" htmlFor="browse-search-input">Search all files</label>

@@ -29,7 +29,7 @@ Upload a file:
 
 X-Filename is required and must be a filename, not a path. Use a normal ASCII filename for the simplest workflow. For Unicode or reserved characters, percent-encode the filename's UTF-8 bytes exactly once (for example, résumé.pdf becomes r%C3%A9sum%C3%A9.pdf). Content-Length is required (curl supplies it for --data-binary). Maximum size is 100 MiB. PDF, Markdown, TXT, and XML are first-class report formats; other file types are accepted.
 
-The server chooses a UTC monthly path such as agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf. A successful response is HTTP 201 JSON with agentUploadId, originalFilename, requestedKey, key, size, contentType, and viewUrl. Return viewUrl to the user (and optionally agentUploadId for search).
+The server chooses a UTC monthly path such as agent-uploads/2026/07/A-K7M9Q2DX_final-report.pdf. A successful response is HTTP 201 JSON with agentUploadId, originalFilename, requestedKey, key, size, contentType, viewUrl, and historyRecorded. Return viewUrl to the user (and optionally agentUploadId for search). If the file was stored but its History event could not be recorded, the upload still succeeds with historyRecorded: false and a historyWarning; do not retry that upload.
 
 Automatic uploads are atomic and never overwrite existing content. A rare generated-ID collision returns retryable HTTP 409. Advanced callers may choose a path with PUT /api/objects/{key}. To deliberately replace a prior agent upload, PUT to its exact returned key and send X-Allow-Overwrite: true. Replacement uses the current ETag so concurrent changes return retryable HTTP 409.
 
@@ -48,7 +48,7 @@ export function openApiDocument(config: Config): Record<string, unknown> {
   const bearer = [{ bearerAuth: [] }];
   return {
     openapi: "3.1.0",
-    info: { title: "Agentic Upload API", version: "1.0.0", description: "Upload files and return authenticated human view links." },
+    info: { title: "Agentic Upload API", version: "1.1.0", description: "Upload files and return authenticated human view links." },
     servers: [{ url: config.publicBaseUrl }],
     paths: {
       "/api/uploads": {
@@ -65,6 +65,23 @@ export function openApiDocument(config: Config): Record<string, unknown> {
           responses: {
             "201": { description: "Stored in the server-assigned namespace", content: { "application/json": { schema: { $ref: "#/components/schemas/AutomaticUploadResult" } } } },
             "400": { description: "Filename or request validation failed; code and hint describe how to correct filename failures", content: { "application/json": { schema: { oneOf: [{ $ref: "#/components/schemas/ValidationError" }, error] } } } }, "401": { $ref: "#/components/responses/Error" }, "409": { description: "Generated-key collision; retry the request with exponential backoff (maximum 3 retries)", content: { "application/json": { schema: { $ref: "#/components/schemas/ConditionalError" } } } }, "411": { $ref: "#/components/responses/Error" }, "413": { $ref: "#/components/responses/Error" }, "500": { $ref: "#/components/responses/Error" }, "502": { $ref: "#/components/responses/Error" },
+          },
+        },
+      },
+      "/api/history": {
+        get: {
+          summary: "List successful agent upload activity",
+          description: "Returns an append-only, newest-first history beginning when History was enabled. Requires the signed browser session cookie.",
+          security: [{ sessionCookie: [] }],
+          parameters: [
+            { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+            { name: "cursor", in: "query", required: false, description: "Opaque cursor returned by the previous page.", schema: { type: "string" } },
+          ],
+          responses: {
+            "200": { description: "History page", content: { "application/json": { schema: { $ref: "#/components/schemas/HistoryPage" } } } },
+            "400": { $ref: "#/components/responses/Error" },
+            "401": { $ref: "#/components/responses/Error" },
+            "500": { $ref: "#/components/responses/Error" },
           },
         },
       },
@@ -132,13 +149,18 @@ export function openApiDocument(config: Config): Record<string, unknown> {
       },
     },
     components: {
-      securitySchemes: { bearerAuth: { type: "http", scheme: "bearer" } },
+      securitySchemes: {
+        bearerAuth: { type: "http", scheme: "bearer" },
+        sessionCookie: { type: "apiKey", in: "cookie", name: "session" },
+      },
       schemas: {
-        UploadResult: { type: "object", required: ["agentUploadId", "requestedKey", "key", "size", "contentType", "viewUrl"], properties: { agentUploadId: { type: "string", pattern: "^A-[0-9A-HJKMNP-TV-Z]{8}$" }, requestedKey: { type: "string" }, key: { type: "string" }, size: { type: "integer" }, contentType: { type: "string" }, viewUrl: { type: "string", format: "uri" } } },
+        UploadResult: { type: "object", required: ["agentUploadId", "requestedKey", "key", "size", "contentType", "viewUrl", "historyRecorded"], properties: { agentUploadId: { type: "string", pattern: "^A-[0-9A-HJKMNP-TV-Z]{8}$" }, requestedKey: { type: "string" }, key: { type: "string" }, size: { type: "integer" }, contentType: { type: "string" }, viewUrl: { type: "string", format: "uri" }, historyRecorded: { type: "boolean", description: "Whether the successful object mutation was also recorded in History." }, historyWarning: { type: "string", description: "Present only when the object was stored but its History event could not be recorded." } } },
         AutomaticUploadResult: { allOf: [{ $ref: "#/components/schemas/UploadResult" }, { type: "object", required: ["originalFilename"], properties: { originalFilename: { type: "string" } } }] },
         ValidationError: { type: "object", required: ["error", "code", "hint"], properties: { error: { type: "string" }, code: { type: "string", enum: ["FILENAME_REQUIRED", "FILENAME_ENCODING_INVALID", "INVALID_FILENAME", "FILENAME_TOO_LONG"] }, hint: { type: "string" } } },
         KeyError: { type: "object", required: ["error", "key"], properties: { error: { type: "string" }, key: { type: "string" } } },
         ConditionalError: { type: "object", required: ["error", "key"], properties: { error: { type: "string", enum: ["object already exists", "object cannot be safely overwritten", "object changed during overwrite"] }, key: { type: "string" }, retryable: { type: "boolean" } } },
+        HistoryEvent: { type: "object", required: ["action", "filename", "agentUploadId", "key", "size", "contentType", "occurredAt", "viewUrl"], properties: { action: { type: "string", enum: ["UPLOAD", "OVERWRITE"] }, filename: { type: "string" }, agentUploadId: { type: "string", pattern: "^A-[0-9A-HJKMNP-TV-Z]{8}$" }, key: { type: "string" }, size: { type: "integer", minimum: 0 }, contentType: { type: "string" }, occurredAt: { type: "string", format: "date-time" }, viewUrl: { type: "string", format: "uri" } } },
+        HistoryPage: { type: "object", required: ["events", "cursor"], properties: { events: { type: "array", items: { $ref: "#/components/schemas/HistoryEvent" } }, cursor: { type: ["string", "null"] } } },
       },
       responses: { Error: { description: "Error", content: { "application/json": { schema: error } } } },
     },

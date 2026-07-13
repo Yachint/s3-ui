@@ -10,6 +10,7 @@ export interface Config {
   sessionSecret: string;
   apiKey: string;
   publicBaseUrl: string;
+  historyDbPath: string;
   port: number;
   nodeEnv: string;
 }
@@ -66,6 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionSecret: env.SESSION_SECRET!,
     apiKey: env.API_KEY!,
     publicBaseUrl: env.PUBLIC_BASE_URL!.replace(/\/+$/, ""),
+    historyDbPath: env.HISTORY_DB_PATH?.trim() || "./data/history.sqlite",
     port,
     nodeEnv: env.NODE_ENV ?? "development",
   };

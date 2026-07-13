@@ -5,6 +5,7 @@ import { Login } from "./views/Login";
 import { Browse } from "./views/Browse";
 import { Viewer } from "./views/Viewer";
 import { Upload } from "./views/Upload";
+import { History } from "./views/History";
 import { routeKind } from "./routes";
 
 /** Decode a `/prefix/of/segments` style path tail into a decoded string, joined by "/". */
@@ -57,6 +58,10 @@ export default function App() {
     const prefix = decodeTail(pathname.slice(pathname === "/b" ? 2 : 3));
     const fullPrefix = prefix ? `${prefix}/` : "";
     return <Browse prefix={fullPrefix} />;
+  }
+
+  if (route === "history") {
+    return <History />;
   }
 
   if (isViewRoute) {

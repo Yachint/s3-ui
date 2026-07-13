@@ -10,6 +10,7 @@ import { buildApiRoutes } from "./api.js";
 import { buildAutomaticUploadRoutes, buildUploadRoutes } from "./upload.js";
 import { SearchIndex } from "./searchIndex.js";
 import { buildDiscoveryRoutes } from "./discovery.js";
+import { HistoryStore } from "./history.js";
 
 let config;
 try {
@@ -21,6 +22,13 @@ try {
 
 const r2 = new R2Client(config);
 const searchIndex = new SearchIndex(r2);
+let history: HistoryStore;
+try {
+  history = new HistoryStore(config.historyDbPath);
+} catch (err) {
+  console.error(`[history] fatal: ${(err as Error).message}`);
+  process.exit(1);
+}
 
 const app = new Hono();
 
@@ -42,9 +50,9 @@ app.route("/", buildDiscoveryRoutes(config));
 // more specific "/api/auth" and "/api/objects" mounts must be registered
 // before the broader "/api" mount.
 app.route("/api/auth", buildAuthRoutes(config));
-app.route("/api/uploads", buildAutomaticUploadRoutes(config, r2, searchIndex));
-app.route("/api/objects", buildUploadRoutes(config, r2, searchIndex));
-app.route("/api", buildApiRoutes(config, r2, searchIndex));
+app.route("/api/uploads", buildAutomaticUploadRoutes(config, r2, searchIndex, history));
+app.route("/api/objects", buildUploadRoutes(config, r2, searchIndex, history));
+app.route("/api", buildApiRoutes(config, r2, searchIndex, history));
 
 // No CORS headers anywhere by design — the SPA is same-origin and the
 // upload API is consumed server-side/CLI, never from a browser origin.
@@ -123,6 +131,12 @@ function shutdown(signal: string): void {
   console.log(`[server] ${signal} received, shutting down`);
   searchIndex.dispose();
   server.close((err) => {
+    try {
+      history.close();
+    } catch (closeErr) {
+      console.error("[history] shutdown failed", closeErr);
+      process.exitCode = 1;
+    }
     if (err) {
       console.error("[server] shutdown failed", err);
       process.exitCode = 1;

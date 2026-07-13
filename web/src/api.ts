@@ -19,6 +19,21 @@ export type SearchResult = {
   objectCount: number;
 };
 export type LoginResult = { ok: true } | { error: string; retryAfterSeconds?: number };
+export type HistoryAction = "UPLOAD" | "OVERWRITE";
+export type HistoryEvent = {
+  action: HistoryAction;
+  filename: string;
+  agentUploadId: string;
+  key: string;
+  size: number;
+  contentType: string;
+  occurredAt: string;
+  viewUrl: string;
+};
+export type HistoryResult = {
+  events: HistoryEvent[];
+  cursor: string | null;
+};
 
 // App.tsx registers its `navigate` function here on mount so this module can
 // redirect to /login on any 401 without importing the router (avoids a
@@ -122,6 +137,12 @@ export async function list(prefix: string, cursor: string | null = null): Promis
 export function search(query: string, signal?: AbortSignal): Promise<SearchResult> {
   const params = new URLSearchParams({ q: query, limit: "50" });
   return request<SearchResult>(`/api/search?${params.toString()}`, { signal });
+}
+
+export function history(cursor: string | null = null, limit = 50): Promise<HistoryResult> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) params.set("cursor", cursor);
+  return request<HistoryResult>(`/api/history?${params.toString()}`);
 }
 
 export type DebouncedSearchCallbacks = {

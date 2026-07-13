@@ -6,6 +6,9 @@ services:
     env_file: .env
     environment:
       PORT: "8080"
+      HISTORY_DB_PATH: /app/data/history.sqlite
+    volumes:
+      - s3-ui-data:/app/data
     labels:
       - "traefik.enable=true"
       # Entrypoint ("websecure") and certresolver ("letsencrypt") names match
@@ -16,3 +19,7 @@ services:
       - "traefik.http.services.s3-ui.loadbalancer.server.port=8080"
     # No published ports on purpose: a host-network traefik reaches the
     # container directly on this compose project's default bridge network.
+
+volumes:
+  s3-ui-data:
+    name: s3-ui-data

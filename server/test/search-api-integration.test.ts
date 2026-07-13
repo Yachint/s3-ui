@@ -7,6 +7,7 @@ import type { Config } from "../src/config.js";
 import type { R2Client, R2ObjectPage } from "../src/r2.js";
 import { SearchIndex } from "../src/searchIndex.js";
 import { buildUploadRoutes } from "../src/upload.js";
+import type { HistoryRepository } from "../src/history.js";
 
 const config: Config = {
   r2AccountId: "account",
@@ -18,11 +19,13 @@ const config: Config = {
   sessionSecret: "a-session-secret-that-is-at-least-32-characters",
   apiKey: "agent-secret",
   publicBaseUrl: "https://files.example.test",
+  historyDbPath: ":memory:",
   port: 8787,
   nodeEnv: "development",
 };
 
 const inertTimers = { setTimer: () => ({}), clearTimer: () => {}, jitterMs: 0 } as const;
+const history: HistoryRepository = { record: () => undefined, list: () => ({ events: [], cursor: null }) };
 
 function mockR2(overrides: Record<string, unknown> = {}): R2Client {
   return {
@@ -52,7 +55,7 @@ async function sessionCookie(): Promise<string> {
 
 test("search requires a browser session and validates query and limit", async () => {
   const index = new SearchIndex(source(), inertTimers);
-  const app = buildApiRoutes(config, mockR2(), index);
+  const app = buildApiRoutes(config, mockR2(), index, history);
   assert.equal((await app.request("http://local/search?q=paper")).status, 401);
 
   const headers = { cookie: await sessionCookie() };
@@ -64,9 +67,69 @@ test("search requires a browser session and validates query and limit", async ()
   index.dispose();
 });
 
+test("history requires a session and validates limits and opaque cursors", async () => {
+  const index = new SearchIndex(source(), inertTimers);
+  const app = buildApiRoutes(config, mockR2(), index, history);
+  assert.equal((await app.request("http://local/history")).status, 401);
+  const headers = { cookie: await sessionCookie() };
+  for (const limit of ["0", "101", "1.5", "nope", ""]) {
+    assert.equal((await app.request(`http://local/history?limit=${limit}`, { headers })).status, 400);
+  }
+  for (const cursor of ["0", "-1", "1.5", "nope", "9007199254740992", ""]) {
+    assert.equal((await app.request(`http://local/history?cursor=${cursor}`, { headers })).status, 400);
+  }
+  index.dispose();
+});
+
+test("history exposes newest-first page data without internal IDs", async () => {
+  const calls: unknown[][] = [];
+  const repository: HistoryRepository = {
+    record: () => undefined,
+    list: (...args) => {
+      calls.push(args);
+      return {
+        events: [{
+          id: 7, action: "UPLOAD", agentUploadId: "A-K7M9Q2DX", filename: "résumé #1.pdf",
+          requestedKey: "reports/résumé #1.pdf", key: "reports/A-K7M9Q2DX_résumé #1.pdf",
+          size: 42, contentType: "application/pdf", occurredAt: "2026-07-13T10:00:00.000Z",
+        }],
+        cursor: "6",
+      };
+    },
+  };
+  const index = new SearchIndex(source(), inertTimers);
+  const app = buildApiRoutes(config, mockR2(), index, repository);
+  const response = await app.request("http://local/history?limit=1&cursor=8", { headers: { cookie: await sessionCookie() } });
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, [[1, 8]]);
+  assert.deepEqual(await response.json(), {
+    events: [{
+      action: "UPLOAD", agentUploadId: "A-K7M9Q2DX", filename: "résumé #1.pdf",
+      key: "reports/A-K7M9Q2DX_résumé #1.pdf",
+      size: 42, contentType: "application/pdf", occurredAt: "2026-07-13T10:00:00.000Z",
+      viewUrl: "https://files.example.test/view/reports/A-K7M9Q2DX_r%C3%A9sum%C3%A9%20%231.pdf",
+    }],
+    cursor: "6",
+  });
+  index.dispose();
+});
+
+test("history database failures return a sanitized 500", async () => {
+  const repository: HistoryRepository = {
+    record: () => undefined,
+    list: () => { throw new Error("private database path"); },
+  };
+  const index = new SearchIndex(source(), inertTimers);
+  const app = buildApiRoutes(config, mockR2(), index, repository);
+  const response = await app.request("http://local/history", { headers: { cookie: await sessionCookie() } });
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: "history unavailable" });
+  index.dispose();
+});
+
 test("search trims its query and returns the public response contract", async () => {
   const index = new SearchIndex(source([{ key: "papers/Report.pdf", size: 42, lastModified: "2026-07-01T00:00:00.000Z" }]), inertTimers);
-  const app = buildApiRoutes(config, mockR2(), index);
+  const app = buildApiRoutes(config, mockR2(), index, history);
   const response = await app.request("http://local/search?q=%20report%20&limit=1", { headers: { cookie: await sessionCookie() } });
   assert.equal(response.status, 200);
   const body = await response.json() as any;
@@ -83,7 +146,7 @@ test("search trims its query and returns the public response contract", async ()
 
 test("a failed cold index build returns a sanitized 502", async () => {
   const index = new SearchIndex({ async listObjects() { throw new Error("credential details"); } }, inertTimers);
-  const app = buildApiRoutes(config, mockR2(), index);
+  const app = buildApiRoutes(config, mockR2(), index, history);
   const response = await app.request("http://local/search?q=paper", { headers: { cookie: await sessionCookie() } });
   assert.equal(response.status, 502);
   assert.deepEqual(await response.json(), { error: "search index unavailable" });
@@ -95,7 +158,7 @@ test("successful uploads write through, failed uploads do not", async () => {
   await index.ensureReady();
   let fail = false;
   const r2 = mockR2({ put: async () => { if (fail) throw new Error("upload failed"); } });
-  const app = buildUploadRoutes(config, r2, index);
+  const app = buildUploadRoutes(config, r2, index, history);
   const headers = { authorization: `Bearer ${config.apiKey}`, "content-type": "application/pdf", "content-length": "3" };
   const success = await app.request("http://local/papers/new.pdf", { method: "PUT", headers, body: "pdf" });
   assert.equal(success.status, 201);
@@ -112,7 +175,7 @@ test("manual rebuild is bearer-only and reports single-flight status", async () 
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const index = new SearchIndex({ async listObjects(): Promise<R2ObjectPage> { await gate; return { files: [], cursor: null }; } }, inertTimers);
-  const app = buildUploadRoutes(config, mockR2(), index);
+  const app = buildUploadRoutes(config, mockR2(), index, history);
   assert.equal((await app.request("http://local/_index/rebuild", { method: "POST" })).status, 401);
   const headers = { authorization: `Bearer ${config.apiKey}` };
   const first = await app.request("http://local/_index/rebuild", { method: "POST", headers });

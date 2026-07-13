@@ -4,6 +4,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Config } from "./config.js";
 import { R2Client, R2Error, guessContentType } from "./r2.js";
 import type { SearchIndex } from "./searchIndex.js";
+import type { HistoryRecord, HistoryRepository } from "./history.js";
 
 const MAX_KEY_LENGTH = 1024;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100MB
@@ -183,7 +184,25 @@ async function putAndIndex(
   return null;
 }
 
-export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: SearchIndex): Hono {
+function recordHistory(history: HistoryRepository, event: HistoryRecord):
+  { historyRecorded: true } | { historyRecorded: false; historyWarning: string } {
+  try {
+    history.record(event);
+    return { historyRecorded: true };
+  } catch (err) {
+    console.error("[history] upload event recording failed", err);
+    return {
+      historyRecorded: false,
+      historyWarning: "Upload stored, but History could not be recorded.",
+    };
+  }
+}
+
+function basename(key: string): string {
+  return key.slice(key.lastIndexOf("/") + 1);
+}
+
+export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: SearchIndex, history: HistoryRepository): Hono {
   const app = new Hono();
 
   app.use("*", bearerAuth(config));
@@ -252,6 +271,16 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
     if (failure) return failure;
 
     const viewUrl = `${config.publicBaseUrl}/view/${encodeKeyPath(key)}`;
+    const historyResult = recordHistory(history, {
+      action: overwrite ? "OVERWRITE" : "UPLOAD",
+      agentUploadId,
+      filename: overwrite ? AGENT_FILENAME_RE.exec(basename(key))![2] : basename(requestedKey),
+      requestedKey,
+      key,
+      size: contentLength,
+      contentType,
+      occurredAt: new Date().toISOString(),
+    });
     return c.json({
       agentUploadId,
       requestedKey,
@@ -259,6 +288,7 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
       size: contentLength,
       contentType,
       viewUrl,
+      ...historyResult,
     }, 201);
   });
 
@@ -279,7 +309,7 @@ export function buildUploadRoutes(config: Config, r2: R2Client, searchIndex: Sea
   return app;
 }
 
-export function buildAutomaticUploadRoutes(config: Config, r2: R2Client, searchIndex: SearchIndex): Hono {
+export function buildAutomaticUploadRoutes(config: Config, r2: R2Client, searchIndex: SearchIndex, history: HistoryRepository): Hono {
   const app = new Hono();
   app.use("*", bearerAuth(config));
 
@@ -336,6 +366,16 @@ export function buildAutomaticUploadRoutes(config: Config, r2: R2Client, searchI
     const contentType = uploadContentType(c, key);
     const failure = await putAndIndex(c, r2, searchIndex, key, contentType, contentLength, { ifNoneMatch: true }, "create", now);
     if (failure) return failure;
+    const historyResult = recordHistory(history, {
+      action: "UPLOAD",
+      agentUploadId,
+      filename: originalFilename,
+      requestedKey,
+      key,
+      size: contentLength,
+      contentType,
+      occurredAt: new Date().toISOString(),
+    });
     return c.json({
       agentUploadId,
       originalFilename,
@@ -344,6 +384,7 @@ export function buildAutomaticUploadRoutes(config: Config, r2: R2Client, searchI
       size: contentLength,
       contentType,
       viewUrl: `${config.publicBaseUrl}/view/${encodeKeyPath(key)}`,
+      ...historyResult,
     }, 201);
   });
   return app;

@@ -23,6 +23,8 @@ ENV PORT=8080
 COPY --from=build /app/server/dist/server.js ./server.js
 COPY --from=build /app/web/dist ./public
 
+RUN mkdir -p /app/data && chown node:node /app/data
+
 USER node
 EXPOSE 8080
 
